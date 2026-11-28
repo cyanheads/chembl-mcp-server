@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-11-27 · ⚠️ Breaking
+
+Find drugs by target or indication and trace the evidence back to ChEMBL source records.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-11 · ⚠️ Breaking
 
 Adds chembl_get_documents for a row's source paper, makes chembl_get_assay a batch lookup (breaking), reads withdrawal flags and warnings in chembl_get_drug_info, applies max_phase_min to structure searches, and moves to mcp-ts-core 0.13.22 on DuckDB 2.
