@@ -1,7 +1,7 @@
 <div align="center">
   <h1>@cyanheads/chembl-mcp-server</h1>
   <p><b>Link compounds to protein targets, rank bioactivity (IC50/Ki/EC50), and look up drug mechanisms and indications over ChEMBL via MCP. STDIO or Streamable HTTP.</b>
-  <div>8 Tools (+1 opt-in) • 2 Resources</div>
+  <div>9 Tools (+1 opt-in) • 2 Resources</div>
   </p>
 </div>
 
@@ -36,9 +36,10 @@ Drug-discovery data from ChEMBL (EBI): the curated link between compounds, prote
 | Tool | Description |
 |:---|:---|
 | `chembl_search_molecules` | Find compounds by name / ChEMBL ID / InChIKey, or run a structure search (exact \| similarity \| substructure) from a SMILES. |
-| `chembl_get_bioactivities` | The flagship compound↔target bridge: bioactivity measurements for a molecule (or its whole family of forms), a target, or **both** (the compound×target pair), ranked on `pchembl_value`, or the measurements without one via `potency_view`. Large sets spill to a canvas. |
-| `chembl_search_targets` | Resolve a protein / gene symbol / UniProt accession to the ChEMBL target ID `chembl_get_bioactivities` needs. |
+| `chembl_get_bioactivities` | Read bioactivity measurements by molecule or family, target, assay, source document, or any combination. Retrieve ranked or null-potency records. Large sets spill to a canvas. |
+| `chembl_search_targets` | Resolve a preferred name, component synonym, UniProt accession, or ChEMBL ID to a target record. |
 | `chembl_get_drug_info` | Drug pharmacology — mechanism(s) of action, molecular target(s), action type, withdrawal and boxed-warning status with ChEMBL's warning records, and clinical indications across the drug's salts and other alternate forms, beside the queried form's own max phase and first-approval year. |
+| `chembl_search_drugs` | Find curated mechanisms by target and indications by disease, or match both within a drug family. |
 | `chembl_get_assay` | Assay provenance behind bioactivity rows, for one assay or a shortlist — type, target, organism, and ChEMBL's 0–9 confidence score. |
 | `chembl_get_documents` | The publication, patent, or deposited dataset behind a bioactivity row's or assay's `document_chembl_id`, for one document or a shortlist — title, authors, journal, year, PubMed ID, and DOI to cite. |
 | `chembl_dataframe_query` | Run a read-only SQL `SELECT` over the bioactivity rows staged on a canvas — rank, group, dedupe, aggregate across the full set. |
@@ -64,7 +65,7 @@ All resource data is also reachable via the tools, so tool-only MCP clients lose
 
 ### `chembl_search_molecules` <sub>tool</sub>
 
-- Default `search_type=name` matches drug names, synonyms, ChEMBL IDs, and InChIKeys in one query; a query that is exactly a ChEMBL ID or InChIKey routes to ChEMBL's single-record lookup instead of the fuzzy text index (`totalCount: 1`)
+- Search names and synonyms with `search_type=name`. Without `max_phase_min`, a canonical ChEMBL ID or a standard InChIKey in any letter case takes the single-record route. A lowercase ChEMBL ID stays on the name-search route.
 - Structure search via `search_type`: `exact`, `similarity` (Tanimoto ≥ `similarity_threshold`, integer 40–100, default 70), or `substructure` — supply `structure` as a SMILES. `max_phase_min` restricts any search type to compounds at or above a max clinical phase (`4` keeps every drug that reached approval, withdrawn ones included, since `max_phase` stays 4 after a withdrawal). A `similarity_threshold` other than the default on a search type that ignores it is named as ignored in the notice. A SMILES ChEMBL cannot parse fails a similarity or substructure search on the first request as `invalid_structure`, not as an outage
 - Every row carries `max_phase`, MW, AlogP, Lipinski rule-of-five violations, and QED; only `search_type=similarity` results carry a Tanimoto `similarity` percent — absent, not null, on other modes
 - Every row also carries `parent_chembl_id`, the parent of its family: `ERLOTINIB HYDROCHLORIDE` (`CHEMBL1079742`) names `CHEMBL553`, and a compound with no recorded hierarchy names itself. A salt can rank ahead of its parent while holding a small share of the family's measurements
@@ -76,7 +77,7 @@ All resource data is also reachable via the tools, so tool-only MCP clients lose
 
 ### `chembl_get_bioactivities` <sub>tool</sub>
 
-- Supply at least one of `molecule_chembl_id` or `target_chembl_id`; supplying both narrows to that compound–target pair — neither is a `missing_filter` error
+- Supply at least one of `molecule_chembl_id`, `target_chembl_id`, `assay_chembl_id`, or `document_chembl_id`. Every supplied scope applies to the count, both potency views, cursor pages, and staged rows.
 - `include_alternate_forms: true` widens `molecule_chembl_id` to its family — the parent and every salt and other alternate form ChEMBL files under it (imatinib `CHEMBL941`: 4,878 measurements alone, 5,802 across its forms); a salt's ID reaches the same family, and each row keeps the form it was measured on. The count, both views, cursor pages, and the spill read the same family; re-send the flag with a cursor. Without `molecule_chembl_id` the flag is an `alternate_forms_without_molecule` error
 - IDs are matched in canonical form: `"chembl941"` and `"  CHEMBL941  "` read as `CHEMBL941`, and a value that is no ChEMBL ID (`"imatinib"`) fails with `-32602` before any request, routing to the search tools — for `molecule_chembl_id`, when `include_alternate_forms` is off and the value goes straight to the filter
 - Filter by `standard_type` (IC50/Ki/EC50/…), `pchembl_value_min`, `assay_type`, `organism`, and `variant`; ranked on `pchembl_value` — comparable only within one `standard_type`
@@ -99,7 +100,7 @@ All resource data is also reachable via the tools, so tool-only MCP clients lose
 - A UniProt accession is the most precise input — chain it from a `uniprot`/`protein` server. `accession` and `target_type` are matched uppercase, the form ChEMBL records (`"p00533"` reads as `P00533`, `"single protein"` as `SINGLE PROTEIN`); `gene_symbol` and `organism` already match case-insensitively
 - Each row carries target type, organism, and component UniProt accessions + gene symbols, flattened from ChEMBL's nested component synonyms
 - Paginated via `nextCursor` / `cursor`, the same contract as `chembl_search_molecules`, `limit` clamp included
-- Chain `target_chembl_id` into `chembl_get_bioactivities`
+- Free-text `query` searches preferred names and component synonyms as substrings. `gene_symbol` accepts any exact component synonym. With both inputs, `query` narrows the preferred name. Pass the target ID into `chembl_get_bioactivities` for measurements or `chembl_search_drugs` for curated mechanisms.
 
 ---
 
@@ -112,6 +113,15 @@ All resource data is also reachable via the tools, so tool-only MCP clients lose
 - The molecule record is fetched first and fails the call if it fails; mechanisms, indications, warnings, and the family's flags follow concurrently with `Promise.allSettled`, so a failed list degrades to a disclosed partial result rather than failing the call. When the family read fails or is cut short, the notice says so, and a null flag is unknown, not `false`
 - Each list carries its own `mechanisms_status` / `indications_status` / `warnings_status` (`complete` / `truncated` / `failed`) next to a `*_total_count` — an empty array is authoritative only when the status is `complete`. A failed list's `*_failure` says whether it ran out of time (`timeout`) or ChEMBL answered with an error (`upstream_error`); a truncated indication list reports `indications_rows_fetched`, which bounds the indications missing, and its shown phases and forms are lower bounds
 - A mechanism's `target_chembl_id` chains into `chembl_get_bioactivities`
+- Set `indication_phase_min: 4` for indications that reached approval. Each mechanism and indication includes its source `refs`. A merged indication carries the references from the forms that meet the phase floor.
+
+---
+
+### `chembl_search_drugs` <sub>tool</sub>
+
+- Supply `target_chembl_id`, `indication`, or both. An indication can be an exact identifier such as `D015464` or `EFO:0000339`, or a substring of a MeSH heading or EFO term.
+- `max_phase_min` filters the mechanism's `max_phase` and the indication's `max_phase_for_ind`. The separate `molecule_max_phase` describes the form that supplied each record. A combined search pairs records from the same family. Use `parent_molecule_chembl_id` to look up that family's pharmacology.
+- `totalCount` counts evidence rows for a target-only or exact indication-ID search. A disease-text search or combined search reports `null`. Follow `nextCursor` to exhaustion, including after an empty intermediate page. `limit` is capped at 100.
 
 ---
 
@@ -327,8 +337,8 @@ An invalid value of any variable, `CHEMBL_*` (validated by the Zod schema in `sr
 | `MCP_HTTP_PORT` | Port for the HTTP server. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session posture; `stateless`, `stateful`, or `auto` (resolves to `stateful`). Overrides the server's stateless declaration. | `stateless` |
 | `MCP_AUTH_MODE` | Auth mode: `none`, `jwt`, or `oauth`. | `none` |
-| `MCP_LOG_LEVEL` | Log level (RFC 5424). | `debug` (the Docker image sets `info`) |
-| `LOGS_DIR` | Directory for log files (Node.js only). | `<project-root>/logs` |
+| `MCP_LOG_LEVEL` | Log level (RFC 5424). | `info` |
+| `LOGS_DIR` | Directory for log files (Node.js only). A relative path resolves against the application root, which for an installed server is the server package's own directory. | `<app-root>/logs` |
 | `LOG_TOOL_FAILURE_PAYLOADS` | Log failed calls' arguments and results with key-name redaction; secrets inside free-form values remain visible. | `false` |
 | `LOG_TOOL_FAILURE_PAYLOAD_MAX_BYTES` | UTF-8 byte cap per logged input/result payload. | `16384` |
 | `OTEL_ENABLED` | Enable [OpenTelemetry instrumentation](https://github.com/cyanheads/mcp-ts-core/tree/main/docs/telemetry). | `false` |

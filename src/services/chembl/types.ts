@@ -144,6 +144,8 @@ export interface Mechanism {
   mechanism_of_action: string | null;
   /** The form of the drug's family the mechanism is recorded on, e.g. a salt. */
   molecule_chembl_id: string | null;
+  /** Sources for this mechanism, in upstream order. */
+  refs: DrugReference[];
   /** ChEMBL target ID the mechanism acts on. */
   target_chembl_id: string | null;
 }
@@ -173,6 +175,8 @@ export interface Indication {
   mesh_heading: string | null;
   /** MeSH descriptor ID, e.g. "D002289". */
   mesh_id: string | null;
+  /** Distinct sources across this indication's selected rows, in first-seen order. */
+  refs: DrugReference[];
 }
 
 /**
@@ -195,8 +199,8 @@ export type ListStatus = 'complete' | 'truncated' | 'failed';
  */
 export type ListFailure = 'timeout' | 'upstream_error';
 
-/** One source ChEMBL cites for a {@link Warning}. */
-export interface WarningRef {
+/** One source ChEMBL cites for a mechanism, indication, or warning. */
+export interface DrugReference {
   /** The source's identifier within its type, e.g. a DailyMed set ID or a PubMed ID. */
   ref_id: string | null;
   /** Source type, e.g. "DailyMed", "FDA", "WHO", "PubMed". */
@@ -214,7 +218,7 @@ export interface Warning {
   /** The form of the drug's family the record is filed on — the parent, or a salt or other alternate form. */
   molecule_chembl_id: string | null;
   /** The sources ChEMBL cites, in upstream order. */
-  refs: WarningRef[];
+  refs: DrugReference[];
   /** Toxicity class, e.g. "cardiotoxicity". */
   warning_class: string | null;
   /** Where it applies — a country, a semicolon-joined list of them, "Worldwide", or a region such as "European Union". */
@@ -249,6 +253,8 @@ export interface DrugInfo {
    * earliest: ChEMBL files deuterated analogs under their parent. `null` if it records none.
    */
   first_approval: number | null;
+  /** The minimum phase applied to the indication rows, when requested. */
+  indication_phase_min?: number;
   /** Clinical indication(s). Empty is authoritative only when `indications_status` is `complete`. */
   indications: Indication[];
   /** Why `indications` failed; `null` unless `indications_status` is `failed`. */
@@ -433,15 +439,29 @@ export interface StructureSearchOptions {
   structure: string;
 }
 
+/** Branch offsets for a name walk. Preferred-only walks disclose the unavailable synonym lookup. */
+export type TargetNamePosition =
+  | { mode: 'merged'; preferredOffset: number; synonymOffset: number }
+  | { mode: 'preferred_only'; preferredOffset: number };
+
+/** One target page, with updated branch positions for a new-style name walk. */
+export interface TargetPage extends Page<Target> {
+  namePosition?: TargetNamePosition;
+  /** ChEMBL omitted the preferred-name count, so totalCount is the number shown. */
+  preferredCountUnavailable?: true;
+}
+
 /** Options for `searchTargets`. */
 export interface SearchTargetsOptions {
   accession?: string | undefined;
   geneSymbol?: string | undefined;
   limit: number;
-  /** Zero-based row to start the upstream window at. Defaults to 0. */
+  /** A prior name page's branch positions. */
+  namePosition?: TargetNamePosition | undefined;
+  /** A prior single-route cursor's upstream offset, including legacy name walks. */
   offset?: number | undefined;
   organism?: string | undefined;
-  /** Free text matched against the preferred name. */
+  /** Literal substring matched against preferred names and, for new name walks, component synonyms. */
   query?: string | undefined;
   /** One ChEMBL target ID, canonical uppercase — ChEMBL matches it exactly and case-sensitively. */
   targetChemblId?: string | undefined;
@@ -470,13 +490,14 @@ export type PotencyView = 'potency_ranked' | 'null_potency';
 export type VariantFilter = { kind: 'wild_type' } | { kind: 'mutation'; mutation: string };
 
 /**
- * Options for `streamActivities` / `countActivities` — at least one of molecule/target
- * id is set by the caller. Both together is legal and ANDs upstream, narrowing the
- * query to the measurements of that one compound against that one target. The count
- * reads only the filters; `offset` and `pageSize` shape the stream's page walk.
+ * Options for activity counts and views. The caller sets at least one molecule,
+ * target, assay, or document scope. ChEMBL ANDs all supplied scopes.
+ * `offset` and `pageSize` shape the page walk.
  */
 export interface GetActivitiesOptions {
+  assayChemblId?: string | undefined;
   assayType?: string | undefined;
+  documentChemblId?: string | undefined;
   /**
    * The molecule scope: one form's own measurements (`form`, the
    * `molecule_chembl_id` filter), or every form's under a family parent (`family`,

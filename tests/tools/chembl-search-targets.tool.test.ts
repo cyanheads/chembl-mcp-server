@@ -90,7 +90,13 @@ describe('chembl_search_targets — resolution', () => {
       ...egfrRaw,
       target_chembl_id: `CHEMBL${i}`,
     }));
-    fetchMock.mockResolvedValueOnce(jsonResponse({ targets, page_meta: { total_count: 40 } }));
+    fetchMock.mockImplementation((url: string | URL) =>
+      Promise.resolve(
+        new URL(String(url)).searchParams.has(synonymContains)
+          ? jsonResponse({ targets: [], page_meta: { total_count: 0 } })
+          : jsonResponse({ targets, page_meta: { total_count: 40 } }),
+      ),
+    );
     const c = ctx();
     await chemblSearchTargets.handler(
       chemblSearchTargets.input.parse({ query: 'kinase', limit: 3 }),
@@ -243,7 +249,17 @@ const TARGETS = [
   target('CHEMBL1862', 'Tyrosine-protein kinase ABL', 'SINGLE PROTEIN', 'Homo sapiens', [
     ['P00519', 'ABL1'],
   ]),
+  target('CHEMBL230', 'Prostaglandin G/H synthase 2', 'SINGLE PROTEIN', 'Homo sapiens', [
+    ['P35354', 'COX-2'],
+  ]),
+  target('CHEMBL4523964', 'COX-1/COX-2', 'SELECTIVITY GROUP', 'Homo sapiens', [
+    ['P35354', 'COX-2'],
+  ]),
+  target('CHEMBL399', 'HeLa', 'CELL-LINE', 'Homo sapiens', []),
 ];
+
+const synonymContains =
+  'target_components__target_component_synonyms__component_synonym__icontains';
 
 /**
  * A fake ChEMBL `/target.json` over {@link TARGETS}, applying each filter the way
@@ -260,6 +276,7 @@ function stubTargetUpstream(): URL[] {
     const p = url.searchParams;
     const lower = (v: string | null) => v?.toLowerCase();
     const gene = p.get('target_components__target_component_synonyms__component_synonym__iexact');
+    const synonym = lower(p.get(synonymContains));
     const matches = TARGETS.filter(
       (t) =>
         (!p.has('target_chembl_id') || t.target_chembl_id === p.get('target_chembl_id')) &&
@@ -273,10 +290,19 @@ function stubTargetUpstream(): URL[] {
               (s) => s.component_synonym.toLowerCase() === lower(gene),
             ),
           )) &&
+        (synonym === undefined ||
+          t.target_components.some((c) =>
+            c.target_component_synonyms.some((s) =>
+              s.component_synonym.toLowerCase().includes(synonym),
+            ),
+          )) &&
         (!p.has('organism__iexact') ||
           t.organism.toLowerCase() === lower(p.get('organism__iexact'))) &&
         (!p.has('target_type') || t.target_type === p.get('target_type')),
     );
+    if (p.get('order_by') === 'target_chembl_id') {
+      matches.sort((a, b) => a.target_chembl_id.localeCompare(b.target_chembl_id));
+    }
     const offset = Number(p.get('offset') ?? 0);
     const limit = Number(p.get('limit') ?? 25);
     return Promise.resolve(
@@ -312,6 +338,273 @@ describe('chembl_search_targets — a target ID as query, and the zero-hit notic
       lines,
     };
   }
+
+  it('finds the human protein by component synonym and deduplicates the selectivity group', async () => {
+    stubTargetUpstream();
+    const result = await call({ query: 'COX-2', organism: 'Homo sapiens' });
+    expect(idsOf(result.structured.targets)).toEqual(['CHEMBL230', 'CHEMBL4523964']);
+    expect(result.structured.totalCount).toBe(2);
+    expect(result.lines.join('\n')).toContain('CHEMBL230');
+    expect(result.lines.join('\n').match(/CHEMBL4523964/g)).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    'preserves primary rows without an upstream total (fresh: %s)',
+    async (fresh) => {
+      fetchMock.mockImplementation((input: string | URL) => {
+        const params = new URL(String(input)).searchParams;
+        const body = params.has(synonymContains)
+          ? { targets: [TARGETS[4]], page_meta: { total_count: 12 } }
+          : { targets: [{ ...egfrRaw, target_chembl_id: 'CHEMBL100' }] };
+        return Promise.resolve(jsonResponse(body));
+      });
+      const result = await call({
+        query: 'growth',
+        ...(fresh ? {} : { cursor: encodeCursor({ offset: 0, limit: 1 }) }),
+        limit: 1,
+      });
+      expect(idsOf(result.structured.targets)).toEqual(['CHEMBL100']);
+      expect(result.structured.totalCount).toBe(1);
+      expect(result.structured).not.toHaveProperty('nextCursor');
+      expect(result.lines.join('\n')).toContain('CHEMBL100');
+      if (fresh) {
+        const disclosure = 'ChEMBL did not provide a preferred-name match count';
+        expect(result.structured.notice).toContain(disclosure);
+        expect(result.lines.join('\n')).toContain(disclosure);
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+      } else {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
+  it('continues a name walk across changing limits and keeps a shared hit once', async () => {
+    const requests = stubTargetUpstream();
+    const first = await call({ query: 'COX-2', limit: 1 });
+    expect(idsOf(first.structured.targets)).toEqual(['CHEMBL230']);
+    expect(first.structured.totalCount).toBe(2);
+    expect(first.lines.join('\n')).toContain(String(first.structured.nextCursor));
+    const last = await call({ query: 'COX-2', limit: 2, cursor: first.structured.nextCursor });
+    expect(idsOf(last.structured.targets)).toEqual(['CHEMBL4523964']);
+    expect(last.structured).toMatchObject({ totalCount: 2, truncated: false });
+    expect(last.structured).not.toHaveProperty('nextCursor');
+    expect(requests).toHaveLength(6);
+    expect(requests.map(({ searchParams: p }) => [p.get('offset'), p.get('limit')])).toEqual([
+      ['0', '1'],
+      ['0', '1'],
+      ['0', '1'],
+      ['0', '2'],
+      ['1', '2'],
+      ['0', '1'],
+    ]);
+  });
+
+  it('fails a merged continuation when the preferred-name total is missing', async () => {
+    stubTargetUpstream();
+    const first = await call({ query: 'COX-2', limit: 1 });
+    fetchMock.mockImplementation((input: string | URL) =>
+      new URL(String(input)).searchParams.has(synonymContains)
+        ? Promise.resolve(jsonResponse({ targets: [TARGETS[5]], page_meta: { total_count: 1 } }))
+        : Promise.resolve(jsonResponse({ targets: [TARGETS[5]] })),
+    );
+    const result = await runToolContract(chemblSearchTargets, {
+      query: 'COX-2',
+      cursor: String(first.structured.nextCursor),
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_unavailable' },
+      },
+    });
+    expect(result.content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'text',
+          text: expect.stringContaining('Retry the target search shortly'),
+        }),
+      ]),
+    );
+  });
+
+  it('keeps componentless matches and applies narrow filters on the synonym branch', async () => {
+    const requests = stubTargetUpstream();
+    const cells = await call({ query: 'HeLa', target_type: 'CELL-LINE' });
+    expect(idsOf(cells.structured.targets)).toEqual(['CHEMBL399']);
+    requests.length = 0;
+    const human = await call({
+      query: 'COX-2',
+      accession: 'P35354',
+      target_type: 'SINGLE PROTEIN',
+      organism: 'Homo sapiens',
+    });
+    expect(idsOf(human.structured.targets)).toEqual(['CHEMBL230']);
+    expect(requests).toHaveLength(3);
+    for (const { searchParams } of requests) {
+      expect(searchParams.get('target_components__accession')).toBe('P35354');
+      expect(searchParams.get('target_type')).toBe('SINGLE PROTEIN');
+      expect(searchParams.get('organism__iexact')).toBe('Homo sapiens');
+    }
+  });
+
+  it('rejects malformed branch positions before reaching ChEMBL', async () => {
+    const state = {
+      offset: 2,
+      limit: 2,
+      targetNameV1: { mode: 'merged', preferredOffset: 0, synonymOffset: 1 },
+    };
+    const result = await runToolContract(chemblSearchTargets, {
+      query: 'COX-2',
+      cursor: encodeCursor(state),
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          reason: 'invalid_cursor',
+          recovery: { hint: expect.stringContaining('pass the previous nextCursor') },
+        },
+      },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('cancels every branch in flight instead of falling back to a preferred-only result', async () => {
+    const abort = new AbortController();
+    const signals: AbortSignal[] = [];
+    const started = Promise.withResolvers<void>();
+    fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+      const signal = init.signal as AbortSignal;
+      signals.push(signal);
+      if (signals.length === 3) started.resolve();
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    });
+    const pending = runToolContract(
+      chemblSearchTargets,
+      { query: 'COX-2' },
+      { context: { signal: abort.signal } },
+    );
+    await started.promise;
+    abort.abort(new DOMException('Caller cancelled the target search.', 'AbortError'));
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(result.content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'text',
+          text: 'Error: Caller cancelled the target search.',
+        }),
+      ]),
+    );
+    expect(signals).toHaveLength(3);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it.each([
+    ['synonyms', 503],
+    ['overlap', 503],
+    ['synonyms', 404],
+    ['overlap', 422],
+  ])('discloses preferred-only results if the %s request returns %s', async (failure, status) => {
+    fetchMock.mockImplementation((input: string | URL) => {
+      const params = new URL(String(input)).searchParams;
+      const isOverlap = params.has('pref_name__icontains') && params.has(synonymContains);
+      const isSynonym = !isOverlap && params.has(synonymContains);
+      if (failure === 'overlap' ? isOverlap : isSynonym) {
+        return Promise.resolve(jsonResponse({}, status));
+      }
+      return Promise.resolve(
+        jsonResponse({
+          targets: Number(params.get('offset')) === 0 ? [egfrRaw] : [TARGETS[1]],
+          page_meta: { total_count: isOverlap ? 1 : isSynonym ? 9 : 2 },
+        }),
+      );
+    });
+    const first = await call({ query: 'growth', limit: 1 });
+    expect(first.structured.totalCount).toBe(2);
+    const notice = 'Results and totalCount cover preferred-name matches only';
+    expect(first.structured.notice).toContain(notice);
+    expect(first.lines.join('\n')).toContain(notice);
+    const last = await call({ query: 'growth', limit: 2, cursor: first.structured.nextCursor });
+    expect(last.structured.totalCount).toBe(2);
+    expect(last.structured.notice).toContain(notice);
+    expect(idsOf(last.structured.targets)).toEqual(['CHEMBL2363049']);
+    expect(last.structured).not.toHaveProperty('nextCursor');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('fails a merged continuation if a secondary lookup cannot finish', async () => {
+    stubTargetUpstream();
+    const first = await call({ query: 'COX-2', limit: 1 });
+    const cursor = first.structured.nextCursor;
+    if (typeof cursor !== 'string') throw new Error('Expected a merged continuation');
+    fetchMock.mockImplementation((input: string | URL) =>
+      new URL(String(input)).searchParams.has(synonymContains)
+        ? Promise.resolve(jsonResponse({}, 404))
+        : Promise.resolve(jsonResponse({ targets: [], page_meta: { total_count: 1 } })),
+    );
+    const result = await runToolContract(chemblSearchTargets, {
+      query: 'COX-2',
+      limit: 1,
+      cursor,
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'upstream_unavailable' },
+      },
+    });
+    expect(result.content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'text',
+          text: expect.stringContaining('retry this page'),
+        }),
+      ]),
+    );
+  });
+
+  it('bounds stalled secondary lookups on a fresh page and returns the preferred match', async () => {
+    vi.useFakeTimers();
+    try {
+      const secondarySignals: AbortSignal[] = [];
+      fetchMock.mockImplementation((input: string | URL, init: RequestInit) => {
+        if (!new URL(String(input)).searchParams.has(synonymContains)) {
+          return Promise.resolve(
+            jsonResponse({ targets: [egfrRaw], page_meta: { total_count: 1 } }),
+          );
+        }
+        const signal = init.signal as AbortSignal;
+        secondarySignals.push(signal);
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      });
+      const pending = call({ query: 'growth', limit: 1 });
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(secondarySignals).toHaveLength(2);
+      expect(secondarySignals.every((signal) => signal.aborted)).toBe(true);
+      const result = await pending;
+      const notice = 'Results and totalCount cover preferred-name matches only';
+      expect(idsOf(result.structured.targets)).toEqual(['CHEMBL203']);
+      expect(result.structured).toMatchObject({
+        totalCount: 1,
+        notice: expect.stringContaining(notice),
+      });
+      expect(result.lines.join('\n')).toContain(notice);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each(['CHEMBL203', ' chembl203 '])(
     'reads the query %j as the target ID through target_chembl_id',
@@ -472,10 +765,12 @@ function stubTargetCorpus(total: number): void {
     const params = new URL(String(url)).searchParams;
     const offset = Number(params.get('offset') ?? 0);
     const limit = Number(params.get('limit') ?? 25);
-    const targets = corpusIds(total)
+    const ids = params.has(synonymContains) ? [] : corpusIds(total);
+    if (params.has('order_by')) ids.sort();
+    const targets = ids
       .slice(offset, offset + limit)
       .map((target_chembl_id) => ({ ...egfrRaw, target_chembl_id }));
-    return Promise.resolve(jsonResponse({ targets, page_meta: { total_count: total } }));
+    return Promise.resolve(jsonResponse({ targets, page_meta: { total_count: ids.length } }));
   });
 }
 
@@ -483,13 +778,35 @@ const corpusIds = (total: number) => Array.from({ length: total }, (_, i) => `CH
 const idsOf = (targets: { target_chembl_id: string }[]) => targets.map((t) => t.target_chembl_id);
 
 describe('chembl_search_targets — cursor pagination', () => {
+  it('continues an existing preferred-name cursor through exhaustion', async () => {
+    stubTargetCorpus(7);
+    let cursor: string | undefined = encodeCursor({ offset: 2, limit: 2 });
+    const walked: string[] = [];
+    for (let page = 0; cursor && page < 3; page++) {
+      const result = await chemblSearchTargets.handler(
+        chemblSearchTargets.input.parse({ query: 'kinase', limit: 2, cursor }),
+        ctx(),
+      );
+      walked.push(...idsOf(result.targets));
+      cursor = result.nextCursor;
+    }
+    expect(walked).toEqual(['CHEMBL2', 'CHEMBL3', 'CHEMBL4', 'CHEMBL5', 'CHEMBL6']);
+    expect(cursor).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const [url] of fetchMock.mock.calls) {
+      const params = new URL(String(url)).searchParams;
+      expect(params.get('pref_name__icontains')).toBe('kinase');
+      expect(params.has('order_by')).toBe(false);
+    }
+  });
+
   it('returns a nextCursor whenever more matches remain', async () => {
     stubTargetCorpus(873);
     const result = await chemblSearchTargets.handler(
       chemblSearchTargets.input.parse({ query: 'kinase', organism: 'Homo sapiens', limit: 3 }),
       ctx(),
     );
-    expect(idsOf(result.targets)).toEqual(['CHEMBL0', 'CHEMBL1', 'CHEMBL2']);
+    expect(idsOf(result.targets)).toEqual(['CHEMBL0', 'CHEMBL1', 'CHEMBL10']);
     expect(decodeCursor(result.nextCursor as string, createMockContext({}))).toMatchObject({
       offset: 3,
     });
@@ -512,7 +829,14 @@ describe('chembl_search_targets — cursor pagination', () => {
     const firstIds = idsOf(first.targets);
     const secondIds = idsOf(second.targets);
     expect(firstIds.filter((id) => secondIds.includes(id))).toEqual([]);
-    expect([...firstIds, ...secondIds]).toEqual(corpusIds(6));
+    expect([...firstIds, ...secondIds]).toEqual([
+      'CHEMBL0',
+      'CHEMBL1',
+      'CHEMBL10',
+      'CHEMBL100',
+      'CHEMBL101',
+      'CHEMBL102',
+    ]);
     // Nested components are flattened on a paged row exactly as on the first page.
     expect(second.targets[0]?.components[0]).toMatchObject({
       accession: 'P00533',
@@ -620,6 +944,45 @@ describe('chembl_search_targets — cursor pagination', () => {
         ctx(),
       ),
     ).rejects.toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { offset: 1.5, limit: 3 },
+    { offset: 3, limit: 1.5 },
+    { offset: 9_007_199_254_740_992, limit: 3 },
+    { offset: 3, limit: 9_007_199_254_740_992 },
+  ])('rejects a cursor with an unsafe integer field %j', async (state) => {
+    const cursor = Buffer.from(JSON.stringify(state)).toString('base64url');
+    stubTargetCorpus(7);
+    const result = await runToolContract(chemblSearchTargets, { query: 'kinase', cursor });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_cursor' } },
+    });
+    expect(result.content).toContainEqual({
+      type: 'text',
+      text: expect.stringContaining('from the previous response'),
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('bounds the rejected cursor echo and describes how to recover', async () => {
+    const cursor = '!'.repeat(80);
+    const result = await runToolContract(chemblSearchTargets, { query: 'kinase', cursor });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          reason: 'invalid_cursor',
+          cursor: `${'!'.repeat(50)}...`,
+          recovery: { hint: expect.stringContaining('next-page cursor') },
+        },
+      },
+    });
+    expect(result.content).toContainEqual({
+      type: 'text',
+      text: expect.stringContaining('next-page `cursor`'),
+    });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

@@ -19,6 +19,28 @@ import { mdInline, mdLineStart } from '@/mcp-server/markdown-text.js';
 import { getChemblService } from '@/services/chembl/chembl-service.js';
 import type { DrugInfo, ListFailure, ListStatus } from '@/services/chembl/types.js';
 
+const ReferencesSchema = z
+  .array(
+    z
+      .object({
+        ref_type: z
+          .string()
+          .nullable()
+          .describe(
+            'Source type, e.g. "DailyMed", "ClinicalTrials", or "PubMed". Null when absent.',
+          ),
+        ref_id: z
+          .string()
+          .nullable()
+          .describe(
+            'Identifier within the source as recorded, including comma-delimited trial IDs. Null when absent.',
+          ),
+        ref_url: z.string().nullable().describe('Link to the source. Null when absent.'),
+      })
+      .describe('One source ChEMBL cites for the record.'),
+  )
+  .describe('The sources ChEMBL cites for the record. Empty when it cites none.');
+
 const MechanismSchema = z
   .object({
     target_chembl_id: z
@@ -43,6 +65,7 @@ const MechanismSchema = z
       .describe(
         'The form of the drug the mechanism is recorded on — the parent, or one of its salts or other alternate forms. Null when ChEMBL names none.',
       ),
+    refs: ReferencesSchema,
   })
   .describe('One mechanism of action linked to its molecular target.');
 
@@ -91,6 +114,9 @@ const IndicationSchema = z
       .describe(
         'The forms of the drug the indication is recorded on, each with its own highest phase for it. Empty when ChEMBL names none.',
       ),
+    refs: ReferencesSchema.describe(
+      'Distinct sources from the rows included in this indication. Empty when none are cited.',
+    ),
   })
   .describe(
     'One clinical indication, listed once per MeSH/EFO pair across the drug and its alternate forms, with the highest phase reached for it and the phase each form reached.',
@@ -142,25 +168,7 @@ const WarningSchema = z
       .describe(
         'The form of the drug the record is filed on — the parent, or one of its salts or other alternate forms. Null when ChEMBL names none.',
       ),
-    refs: z
-      .array(
-        z
-          .object({
-            ref_type: z
-              .string()
-              .nullable()
-              .describe('Source type, e.g. "DailyMed", "FDA", "WHO", "PubMed". Null when absent.'),
-            ref_id: z
-              .string()
-              .nullable()
-              .describe(
-                'Identifier within the source, e.g. a DailyMed set ID or a PubMed ID. Null when absent.',
-              ),
-            ref_url: z.string().nullable().describe('Link to the source. Null when absent.'),
-          })
-          .describe('One source ChEMBL cites for the record.'),
-      )
-      .describe('The sources ChEMBL cites for the record. Empty when it cites none.'),
+    refs: ReferencesSchema,
   })
   .describe('One withdrawal or boxed-warning record ChEMBL files on a form of the drug.');
 
@@ -187,7 +195,7 @@ const rowTotalDescription = (label: 'mechanism' | 'warning') =>
   `Total ${label} rows ChEMBL holds for the molecule and its alternate forms. Exceeds the returned array length exactly when the status is "truncated". Null when the fetch failed — the count is unknown, never 0.`;
 
 const INDICATIONS_TOTAL_DESCRIPTION =
-  'When the status is "complete", the number of distinct indications — the returned array length, rows recorded on several forms counted once. When "truncated", the indication rows ChEMBL holds for the molecule and its alternate forms, an upper bound on the distinct indications. Null when the fetch failed — the count is unknown, never 0.';
+  'When the status is "complete", the number of distinct indications — the returned array length, rows recorded on several forms counted once. When "truncated", the indication rows ChEMBL holds for the molecule and its alternate forms, an upper bound on the distinct indications. Counts apply to the selected phase range. Null when the fetch failed — the count is unknown, never 0.';
 
 const INDICATIONS_ROWS_FETCHED_DESCRIPTION =
   'Indication rows fetched from ChEMBL for the molecule and its alternate forms, before rows recorded on several forms merge. When the status is "truncated", each row not fetched (indications_total_count minus this) can add at most one indication, so that difference bounds the indications missing. Null when the fetch failed.';
@@ -287,14 +295,25 @@ function buildNotice(
      */
     clauses.push(
       label === 'indications'
-        ? `Only ${shown} indications were returned — the single-request page cap fetched ${rows} of the ${total} indication rows ChEMBL records for this family, so up to ${total - rows} more indications are not reachable through this tool, and each shown indication's max_phase_for_ind and forms are lower bounds: the rows not fetched can raise a phase or add a form.`
+        ? `Only ${shown} indications were returned — the single-request page cap fetched ${rows} of the ${total} indication rows ChEMBL records for this family${info.indication_phase_min === undefined ? '' : ` at phase ${info.indication_phase_min} or higher`}, so up to ${total - rows} more indications are not reachable through this tool, and each shown indication's max_phase_for_ind and forms are lower bounds: the rows not fetched can raise a phase or add a form.`
         : `Only ${shown} of ${total} ${label} were returned — the single-request page cap bounded the list, so the remaining ${total - shown} are not reachable through this tool.`,
     );
   }
 
   // The research-compound reading is a claim about the molecule, so it is only
   // available when both pharmacology lists were actually retrieved and came back empty.
-  if ([mechanisms, indications].every((list) => list.status === 'complete' && list.shown === 0)) {
+  if (
+    info.indication_phase_min !== undefined &&
+    indications.status === 'complete' &&
+    indications.shown === 0
+  ) {
+    clauses.push(
+      `No indications reached phase ${info.indication_phase_min} or higher for ${id}. Omit indication_phase_min to see all recorded indications.`,
+    );
+  } else if (
+    info.indication_phase_min === undefined &&
+    [mechanisms, indications].every((list) => list.status === 'complete' && list.shown === 0)
+  ) {
     clauses.push(
       `No mechanisms or indications recorded for ${id} (max_phase ${info.max_phase ?? '—'}). It may be a research compound rather than an approved drug — use chembl_get_bioactivities to see what it hits.`,
     );
@@ -353,25 +372,29 @@ function linkDestination(url: string): string {
     .replace(/\r\n?|\n/g, (lineBreak) => encodeURIComponent(lineBreak));
 }
 
-/** One warning as a list item, its cited sources nested under it as links. */
-function renderWarning(warning: DrugInfoOutput['warnings'][number]): string[] {
-  const lines = [
-    `- ${mdLineStart(warning.warning_type ?? '—')} — class: ${mdInline(warning.warning_class ?? '—')} | country: ${mdInline(warning.warning_country ?? '—')} | year: ${warning.warning_year ?? '—'} | description: ${mdInline(warning.warning_description ?? '—')} | EFO: ${mdInline(warning.efo_term ?? '—')} [${mdInline(warning.efo_id ?? '—')}] | recorded on ${mdInline(warning.molecule_chembl_id ?? '—')}`,
-  ];
-  if (warning.refs.length === 0) lines.push('  - no source recorded');
-  for (const ref of warning.refs) {
+/** Sources nested under a drug pharmacology record. */
+function renderReferences(refs: z.infer<typeof ReferencesSchema>): string[] {
+  if (refs.length === 0) return ['  - no source recorded'];
+  return refs.map((ref) => {
     const link = ref.ref_url === null ? '—' : `[source](<${linkDestination(ref.ref_url)}>)`;
-    lines.push(`  - ${mdLineStart(ref.ref_type ?? '—')} ${mdInline(ref.ref_id ?? '—')} — ${link}`);
-  }
-  return lines;
+    return `  - ${mdLineStart(ref.ref_type ?? '—')} ${mdInline(ref.ref_id ?? '—')} — ${link}`;
+  });
 }
 
 export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
   title: 'chembl-get-drug-info',
   description:
-    'Pharmacology for a drug (molecule): mechanism(s) of action, the molecular target(s) it acts on, action type (inhibitor / agonist / …), max clinical phase, first-approval year, whether it has been withdrawn from a market or carries a boxed warning with ChEMBL\'s withdrawal and boxed-warning records, and clinical indications with the max phase reached for each. A withdrawn drug keeps max_phase 4 — read withdrawn and warnings before taking phase 4 as on the market. Supply molecule_chembl_id (from chembl_search_molecules) — a parent or any of its salts and other alternate forms reads the same family: ChEMBL often records a drug\'s mechanisms, approved indications, and warnings on a salt, so both flags and every list cover the whole family under parent_molecule_chembl_id, isotope-labelled and deuterated analogs included. max_phase and first_approval come from the queried form\'s own record, never from the family, since an analog filed under an approved parent can itself be investigational; re-call with parent_molecule_chembl_id to read them for the parent. Each mechanism and warning names the form it is recorded on, and each indication is listed once per MeSH/EFO pair at the highest phase any form reached, with the forms it is recorded on, each at its own phase. Distinct from the openfda server\'s label/adverse-event view — this is the curated mechanism-and-indication record. A mechanism\'s target_chembl_id chains into chembl_get_bioactivities for compounds hitting the same target. Each list carries its own retrieval state: an empty mechanisms, indications, or warnings array means the molecule has none recorded only when the matching mechanisms_status / indications_status / warnings_status is "complete" — "failed" means the list was not retrieved (the request ran out of time or ChEMBL answered with an error, as the matching *_failure says) and the array says nothing about the molecule, and "truncated" means the page cap fetched fewer rows than ChEMBL holds, which the matching *_total_count reports.',
+    'Drug pharmacology from ChEMBL: mechanisms of action and their targets, indications and their phases, withdrawal and boxed-warning records, and the sources ChEMBL cites for each. The molecule_chembl_id can identify the parent, a salt, or another alternate form. Both flags and every list cover the family under parent_molecule_chembl_id, including isotope-labelled forms. max_phase and first_approval describe the queried form. Withdrawn drugs retain phase 4; read withdrawn and warnings for market status. Set indication_phase_min to filter indication rows before merging by MeSH/EFO pair. Each indication keeps the contributing forms, their own phases, and distinct references. A mechanism\'s target_chembl_id chains into chembl_get_bioactivities. Each list marks its retrieval state: "complete" covers the selected rows, "truncated" hit the page cap, and "failed" leaves the list and its count unknown; see the matching *_failure.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
+    indication_phase_min: z
+      .number()
+      .min(-1)
+      .max(4)
+      .optional()
+      .describe(
+        'Minimum recorded phase for indication rows, from −1 to 4 (4 = approved, 0.5 = early phase 1). Applied before rows merge. Omit for all indications.',
+      ),
     molecule_chembl_id: moleculeRefInput.describe(
       'ChEMBL molecule ID (from chembl_search_molecules), e.g. "CHEMBL939" for gefitinib, or the molecule\'s standard InChIKey, e.g. "XGALLCVXEZPNRQ-UHFFFAOYSA-N". A salt or other alternate form answers with its parent\'s family, the same as the parent.',
     ),
@@ -424,8 +447,12 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
     indications: z
       .array(IndicationSchema)
       .describe(
-        'Clinical indications. Empty is authoritative only when indications_status is "complete". When "truncated", each indication\'s max_phase_for_ind and forms are lower bounds: rows past the page cap can raise a phase or add a form.',
+        'Clinical indications in the selected phase range. Empty is authoritative only when indications_status is "complete". When "truncated", rows past the page cap can raise a phase or add a form or reference.',
       ),
+    indication_phase_min: z
+      .number()
+      .optional()
+      .describe('Minimum recorded phase selected on indication rows. Present only when supplied.'),
     indications_total_count: z.number().nullable().describe(INDICATIONS_TOTAL_DESCRIPTION),
     indications_rows_fetched: z.number().nullable().describe(INDICATIONS_ROWS_FETCHED_DESCRIPTION),
     indications_status: ListStatusSchema.describe(statusDescription('indication')),
@@ -471,6 +498,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
     const { family_read: familyRead, ...info } = await getChemblService().getDrugInfo(
       input.molecule_chembl_id,
       ctx,
+      { indicationPhaseMin: input.indication_phase_min },
     );
     // One notice writer for every list and the family read — independent writers
     // would clobber each other on the single notice string.
@@ -507,10 +535,14 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
         lines.push(
           `- ${mdLineStart(m.mechanism_of_action ?? '—')} (${mdInline(m.action_type ?? '—')}) → target ${mdInline(m.target_chembl_id ?? '—')} — recorded on ${mdInline(m.molecule_chembl_id ?? '—')}`,
         );
+        lines.push(...renderReferences(m.refs));
       }
     }
     lines.push('');
     lines.push('### Indications');
+    if (result.indication_phase_min !== undefined) {
+      lines.push(`indication_phase_min: ${result.indication_phase_min}`);
+    }
     lines.push(
       renderListState('indications', {
         failure: result.indications_failure,
@@ -521,7 +553,13 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       }),
     );
     if (result.indications.length === 0) {
-      if (result.indications_status === 'complete') lines.push('— none recorded');
+      if (result.indications_status === 'complete') {
+        lines.push(
+          result.indication_phase_min === undefined
+            ? '— none recorded'
+            : `— no indications reached phase ${result.indication_phase_min} or higher`,
+        );
+      }
     } else {
       for (const i of result.indications) {
         const forms = i.forms
@@ -530,6 +568,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
         lines.push(
           `- ${mdLineStart(i.mesh_heading ?? '—')} [MeSH ${mdInline(i.mesh_id ?? '—')}] / EFO: ${mdInline(i.efo_term ?? '—')} [${mdInline(i.efo_id ?? '—')}] (max phase ${i.max_phase_for_ind ?? '—'}) — recorded on ${forms || '—'}`,
         );
+        lines.push(...renderReferences(i.refs));
       }
     }
     lines.push('');
@@ -545,7 +584,12 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
     if (result.warnings.length === 0) {
       if (result.warnings_status === 'complete') lines.push('— none recorded');
     } else {
-      for (const warning of result.warnings) lines.push(...renderWarning(warning));
+      for (const warning of result.warnings) {
+        lines.push(
+          `- ${mdLineStart(warning.warning_type ?? '—')} — class: ${mdInline(warning.warning_class ?? '—')} | country: ${mdInline(warning.warning_country ?? '—')} | year: ${warning.warning_year ?? '—'} | description: ${mdInline(warning.warning_description ?? '—')} | EFO: ${mdInline(warning.efo_term ?? '—')} [${mdInline(warning.efo_id ?? '—')}] | recorded on ${mdInline(warning.molecule_chembl_id ?? '—')}`,
+        );
+        lines.push(...renderReferences(warning.refs));
+      }
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

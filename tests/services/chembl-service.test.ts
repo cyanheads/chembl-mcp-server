@@ -403,7 +403,7 @@ describe('ChemblService.searchMolecules — exact-shape routing', () => {
   });
 
   it.each([
-    ['bsynrymutxbxsq-uhffffaoysa-n', 'lowercase InChIKey'],
+    ['bsynrymutxbxsq-uhfffaoysa-2', 'non-letter InChIKey suffix'],
     ['BSYNRYMUTXBXSQ-UHFFFAOYSA', 'InChIKey missing its final block'],
     ['BSYNRYMUTXBXSQ-UHFFFAOYSA-NN', 'InChIKey with an over-long final block'],
     ['CHEMBL', 'CHEMBL prefix with no number'],

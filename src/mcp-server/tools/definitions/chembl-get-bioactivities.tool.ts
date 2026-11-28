@@ -576,22 +576,32 @@ function parseVariant(raw: string | undefined): VariantFilter | undefined {
 export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
   title: 'chembl-get-bioactivities',
   description:
-    'The flagship compound↔target bioactivity bridge: measurements for a molecule (target deconvolution / selectivity), a target (lead finding), or both together (how potently one compound hits one target). Supply at least one of molecule_chembl_id (from chembl_search_molecules) or target_chembl_id (from chembl_search_targets) — supplying both narrows to that compound–target pair, supplying neither is an error. A drug\'s measurements are often split across its salts and other alternate forms, so molecule_chembl_id reads that one form unless include_alternate_forms widens it to the whole family under its parent (a salt\'s ID included), every view, page, and spill reading the same family. Filter by standard_type (IC50/Ki/EC50/…), minimum potency pchembl_value_min, assay_type, organism, and variant (wild type, or one recorded mutant such as "T315I"). Each row carries its activity_comment and data_validity_comment, its assay variant, its source document for citation, its family parent_molecule_chembl_id (merge a drug with its salts on it), ChEMBL\'s potential_duplicate flag for repeat citations, and its assay format (bao_label). Not every measurement has a derivable pchembl_value, so potency_view picks which side of that split you get: the default "potency_ranked" returns the measurements that have one, most potent first (ChEMBL sorts the rest first otherwise, which is why they are not merged), and "null_potency" returns exactly the measurements that have none. totalCount is the honest full match count across both views either way. Mixing measurement types (IC50 vs Ki) is a scientific error — set standard_type to compare like with like. A popular target carries tens of thousands of rows: results spill to a DataCanvas table (call chembl_dataframe_describe for its columns, then chembl_dataframe_query for honest aggregates across the staged set), while an inline preview answers the immediate question. Each view stages its own table (bioactivities / bioactivities_null_potency), so running both against one canvas_id lets a UNION ALL rebuild the full set. A canvas is minted only when a view spills; pass its canvas_id back and every later non-cursor call re-stages the table of its view with its own rows, even when they fit inline or none match, so a successful call never leaves rows from an earlier query in it, and a spill that fails or is cancelled leaves the earlier table in place. The spill is bounded by a row cap (CHEMBL_MAX_SPILL_ROWS) and a time budget (CHEMBL_SPILL_DEADLINE_MS); when either stops it short of the view, truncated is true, truncated_by names the bound, and the table is a bounded slice, not the complete view. The inline rows are always capped at limit, so compare that against totalCount before treating them as the whole answer. Spilling needs the canvas, which is on unless the server sets CANVAS_PROVIDER_TYPE=none. Whenever a call stages nothing and rows remain past this page — the canvas is off, or the view fit inline with no canvas_id — nextCursor continues the view: pass it back as cursor, with the same filters and potency_view, for the next page. A cursor page is always returned inline and never staged, canvas or not.',
+    'Read measurements for a molecule, target, assay, or source document. Supply at least one of molecule_chembl_id (from chembl_search_molecules), target_chembl_id (from chembl_search_targets), assay_chembl_id (from chembl_get_assay or an activity row), or document_chembl_id (from chembl_get_documents, chembl_get_assay, or an activity row). Every supplied ID narrows the same query: a molecule and target read that compound–target pair, and a molecule and document read that compound within one source. A drug\'s measurements are often split across its salts and other alternate forms, so molecule_chembl_id reads that one form unless include_alternate_forms widens it to the whole family under its parent (a salt\'s ID included), every view, page, and spill reading the same family. Filter by standard_type (IC50/Ki/EC50/…), minimum potency pchembl_value_min, assay_type, organism, and variant (wild type, or one recorded mutant such as "T315I"). Each row carries its activity_comment and data_validity_comment, its assay variant, its source document for citation, its family parent_molecule_chembl_id (merge a drug with its salts on it), ChEMBL\'s potential_duplicate flag for repeat citations, and its assay format (bao_label). Not every measurement has a derivable pchembl_value, so potency_view picks which side of that split you get: the default "potency_ranked" returns the measurements that have one, most potent first (ChEMBL sorts the rest first otherwise, which is why they are not merged), and "null_potency" returns exactly the measurements that have none. totalCount is the honest full match count across both views either way. Mixing measurement types (IC50 vs Ki) is a scientific error — set standard_type to compare like with like. A popular target carries tens of thousands of rows: results spill to a DataCanvas table (call chembl_dataframe_describe for its columns, then chembl_dataframe_query for honest aggregates across the staged set), while an inline preview answers the immediate question. Each view stages its own table (bioactivities / bioactivities_null_potency), so running both against one canvas_id lets a UNION ALL rebuild the full set. A canvas is minted only when a view spills; pass its canvas_id back and every later non-cursor call re-stages the table of its view with its own rows, even when they fit inline or none match, so a successful call never leaves rows from an earlier query in it, and a spill that fails or is cancelled leaves the earlier table in place. The spill is bounded by a row cap (CHEMBL_MAX_SPILL_ROWS) and a time budget (CHEMBL_SPILL_DEADLINE_MS); when either stops it short of the view, truncated is true, truncated_by names the bound, and the table is a bounded slice, not the complete view. The inline rows are always capped at limit, so compare that against totalCount before treating them as the whole answer. Spilling needs the canvas, which is on unless the server sets CANVAS_PROVIDER_TYPE=none. Whenever a call stages nothing and rows remain past this page — the canvas is off, or the view fit inline with no canvas_id — nextCursor continues the view: pass it back as cursor, with the same filters and potency_view, for the next page. A cursor page is always returned inline and never staged, canvas or not.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     molecule_chembl_id: optionalMoleculeRefInput.describe(
-      'ChEMBL molecule ID (from chembl_search_molecules), e.g. "CHEMBL941". Supply this, target_chembl_id, or both — both narrows to that compound–target pair.',
+      'ChEMBL molecule ID (from chembl_search_molecules), e.g. "CHEMBL941". One of the required scope IDs. Combines with any target, assay, or document supplied.',
     ),
     include_alternate_forms: z
       .boolean()
       .default(false)
       .describe(
-        "Widen molecule_chembl_id to its whole family: the parent it belongs to and every salt and other alternate form ChEMBL files under it (a drug's measurements are often split across them). A salt's ID reaches its parent's family; each row keeps the molecule_chembl_id of the form it was measured on. Requires molecule_chembl_id; combines with target_chembl_id and every filter. Defaults to false: that one form's measurements only.",
+        "Widen molecule_chembl_id to its whole family: the parent it belongs to and every salt and other alternate form ChEMBL files under it (a drug's measurements are often split across them). A salt's ID reaches its parent's family; each row keeps the molecule_chembl_id of the form it was measured on. Requires molecule_chembl_id; combines with every other scope ID and filter. Defaults to false: that one form's measurements only.",
       ),
     target_chembl_id: optionalChemblIdInput(
       'Must be a ChEMBL target ID like CHEMBL203 — find one with chembl_search_targets.',
     ).describe(
-      'ChEMBL target ID (from chembl_search_targets), e.g. "CHEMBL203". Supply this, molecule_chembl_id, or both — both narrows to that compound–target pair.',
+      'ChEMBL target ID (from chembl_search_targets), e.g. "CHEMBL203". One of the required scope IDs. Combines with any molecule, assay, or document supplied.',
+    ),
+    assay_chembl_id: optionalChemblIdInput(
+      'Must be a ChEMBL assay ID like CHEMBL683040. Use the assay_chembl_id from an assay record or activity row.',
+    ).describe(
+      'Restrict to one assay, e.g. "CHEMBL683040" from chembl_get_assay or an activity row. A scope ID that works alone or combines with any other scope IDs.',
+    ),
+    document_chembl_id: optionalChemblIdInput(
+      'Must be a ChEMBL document ID like CHEMBL1129035. Use the document_chembl_id from a source document, assay, or activity row.',
+    ).describe(
+      'Restrict to one source document, e.g. "CHEMBL1129035" from chembl_get_documents, an assay, or an activity row. A scope ID that works alone or combines with any other scope IDs.',
     ),
     standard_type: z
       .string()
@@ -649,7 +659,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
       .string()
       .optional()
       .describe(
-        "Opaque continuation token from a previous call's nextCursor — resumes the view where that page ended. Omit for the first page. Re-send the same molecule_chembl_id/target_chembl_id, include_alternate_forms, filters, and potency_view that minted it (only limit may change; it sets this page's size); redeeming it against different filters walks a different result set. A cursor page is returned inline and never staged, even with the canvas enabled.",
+        "Opaque continuation token from a previous call's nextCursor — resumes the view where that page ended. Omit for the first page. Re-send the same scope IDs, include_alternate_forms, filters, and potency_view that minted it (only limit may change; it sets this page's size); redeeming it against different filters walks a different result set. A cursor page is returned inline and never staged, even with the canvas enabled.",
       ),
   }),
   output: z.object({
@@ -720,7 +730,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
         scope: z
           .string()
           .describe(
-            'Which IDs scoped the query: the molecule, the target, or both when it narrowed to a compound–target pair. Under include_alternate_forms the molecule side names the family parent whose forms were read.',
+            'Every molecule, target, assay, or document ID that scoped the query. Under include_alternate_forms the molecule scope also names the family parent whose forms were read.',
           ),
         standard_type: z.string().nullable().describe('The standard_type filter applied, or null.'),
         pchembl_value_min: z
@@ -769,9 +779,9 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
     {
       reason: 'missing_filter',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'Neither molecule_chembl_id nor target_chembl_id was supplied, so the query had nothing to scope to.',
+      when: 'No molecule, target, assay, or document ID was supplied to scope the query.',
       recovery:
-        'Supply molecule_chembl_id (from chembl_search_molecules), target_chembl_id (from chembl_search_targets), or both to narrow to one compound–target pair.',
+        'Supply at least one of molecule_chembl_id, target_chembl_id, assay_chembl_id, or document_chembl_id.',
     },
     {
       reason: 'not_a_chembl_id',
@@ -785,7 +795,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'include_alternate_forms was set without molecule_chembl_id, so there was no molecule whose family to read.',
       recovery:
-        'Supply molecule_chembl_id (from chembl_search_molecules) alongside include_alternate_forms, or drop the flag to query the target alone.',
+        'Supply molecule_chembl_id (from chembl_search_molecules) alongside include_alternate_forms, or drop the flag to query the other scopes.',
     },
     {
       reason: 'contradictory_potency_filter',
@@ -805,16 +815,17 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
   ],
 
   async handler(input, ctx) {
-    // The schema has trimmed both IDs, uppercased a ChEMBL ID, and read a blank as unset.
+    // The schema trims scopes, uppercases ChEMBL IDs, and reads blanks as unset.
     const moleculeId = input.molecule_chembl_id;
     const targetId = input.target_chembl_id;
+    const assayId = input.assay_chembl_id;
+    const documentId = input.document_chembl_id;
 
     /**
-     * At-least-one gate — Zod cannot express a cross-field requirement, so enforce
-     * here. Both together is a legitimate query: ChEMBL ANDs the two filters, so the
-     * pair resolves to the measurements of that one compound against that one target.
+     * Check the scope after normalization so blank form fields count as omitted.
+     * ChEMBL ANDs every supplied scope.
      */
-    if (!moleculeId && !targetId) {
+    if (!moleculeId && !targetId && !assayId && !documentId) {
       throw ctx.fail('missing_filter');
     }
     if (input.include_alternate_forms && !moleculeId) {
@@ -895,21 +906,19 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
             id: (await service.getMolecule(moleculeId, ctx, deadline)).parent_chembl_id,
           }
         : { scope: 'form', id: moleculeId };
-    const moleculeScope =
-      molecule?.scope === 'family'
-        ? `molecule ${moleculeId} with its alternate forms (parent ${molecule.id})`
-        : `molecule ${moleculeId}`;
+    const scopes = [
+      moleculeId &&
+        (molecule?.scope === 'family'
+          ? `molecule ${moleculeId} with its alternate forms (parent ${molecule.id})`
+          : `molecule ${moleculeId}`),
+      targetId && `target ${targetId}`,
+      assayId && `assay ${assayId}`,
+      documentId && `document ${documentId}`,
+    ].filter(Boolean);
 
     ctx.enrich({
       appliedFilters: {
-        // Name both sides when both narrowed the query — reporting only the molecule
-        // would read as an unfiltered compound sweep the caller never asked for.
-        scope:
-          moleculeId && targetId
-            ? `${moleculeScope} × target ${targetId}`
-            : moleculeId
-              ? moleculeScope
-              : `target ${targetId}`,
+        scope: scopes.join(' × '),
         standard_type: standardType ?? null,
         pchembl_value_min: input.pchembl_value_min ?? null,
         assay_type: assayType ?? null,
@@ -921,6 +930,8 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
     const filters: GetActivitiesOptions = {
       molecule,
       targetChemblId: targetId,
+      assayChemblId: assayId,
+      documentChemblId: documentId,
       standardType,
       pchemblValueMin: input.pchembl_value_min,
       assayType,

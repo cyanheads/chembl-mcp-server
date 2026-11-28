@@ -565,10 +565,13 @@ function jsonResponse(body: unknown, status = 200): Response {
 function select(rows: Row[], params: URLSearchParams): Row[] {
   const form = params.get('molecule_chembl_id');
   const parent = params.get('parent_molecule_chembl_id');
+  const phaseMin = params.get('max_phase_for_ind__gte');
   return rows.filter(
     (row) =>
       (form === null || row.molecule_chembl_id === form) &&
-      (parent === null || row.parent_molecule_chembl_id === parent),
+      (parent === null || row.parent_molecule_chembl_id === parent) &&
+      (phaseMin === null ||
+        (row.max_phase_for_ind != null && Number(row.max_phase_for_ind) >= Number(phaseMin))),
   );
 }
 

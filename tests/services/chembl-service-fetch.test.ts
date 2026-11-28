@@ -585,7 +585,7 @@ describe('ChemblService — one upstream time budget per call (#33)', () => {
      */
     const starts = recordStarts(neverAnswers);
     const { error, elapsedMs } = await settleUnderFakeTimers(
-      service().getDrugInfo('CHEMBL25', ctx(), new CallDeadline(10_000)),
+      service().getDrugInfo('CHEMBL25', ctx(), { deadline: new CallDeadline(10_000) }),
     );
     expectLeakFree(error);
     expect(error).toMatchObject({
@@ -613,7 +613,7 @@ describe('ChemblService — one upstream time budget per call (#33)', () => {
         : neverAnswers(input, init),
     );
     const { value, elapsedMs } = await settleUnderFakeTimers(
-      service().getDrugInfo('CHEMBL941', ctx(), new CallDeadline(10_000)),
+      service().getDrugInfo('CHEMBL941', ctx(), { deadline: new CallDeadline(10_000) }),
     );
     expect(value).toMatchObject({
       parent_molecule_chembl_id: 'CHEMBL941',
@@ -854,7 +854,7 @@ describe('ChemblService — a query SMILES ChEMBL cannot parse (#43)', () => {
   it.each<[string, () => Promise<unknown>]>([
     [
       'a target search',
-      () => new ChemblService(config).searchTargets({ query: 'kinase', limit: 2 }, ctx()),
+      () => new ChemblService(config).searchTargets({ accession: 'P00533', limit: 2 }, ctx()),
     ],
     [
       'an activity page',
@@ -1490,6 +1490,7 @@ describe('ChemblService.getDrugInfo — Promise.allSettled composition', () => {
         target_chembl_id: 'CHEMBL203',
         mechanism_of_action: 'EGFR inhibitor',
         action_type: 'INHIBITOR',
+        refs: [],
       },
     ]);
     expect(info.indications).toEqual([
@@ -1500,6 +1501,7 @@ describe('ChemblService.getDrugInfo — Promise.allSettled composition', () => {
         efo_term: 'non-small cell lung carcinoma',
         max_phase_for_ind: 4,
         forms: [{ molecule_chembl_id: 'CHEMBL939', max_phase_for_ind: 4 }],
+        refs: [],
       },
     ]);
   });
@@ -1634,6 +1636,7 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
     efo_id: 'EFO:0000339',
     efo_term: 'chronic myelogenous leukemia',
     max_phase_for_ind: 4,
+    refs: [],
     forms: [
       { molecule_chembl_id: 'CHEMBL941', max_phase_for_ind: 2 },
       { molecule_chembl_id: 'CHEMBL1642', max_phase_for_ind: 4 },
@@ -1671,12 +1674,14 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
         target_chembl_id: 'CHEMBL1862',
         mechanism_of_action: 'Tyrosine-protein kinase ABL inhibitor',
         action_type: 'INHIBITOR',
+        refs: [],
       },
       {
         molecule_chembl_id: 'CHEMBL1642',
         target_chembl_id: 'CHEMBL1936',
         mechanism_of_action: 'Stem cell growth factor receptor inhibitor',
         action_type: 'INHIBITOR',
+        refs: [],
       },
     ]);
     expect(parent.mechanisms_status).toBe('complete');
@@ -1695,6 +1700,7 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
         efo_id: 'EFO:0000703',
         efo_term: 'gastrointestinal stromal tumor',
         max_phase_for_ind: 4,
+        refs: [],
         forms: [{ molecule_chembl_id: 'CHEMBL1642', max_phase_for_ind: 4 }],
       },
       {
@@ -1703,6 +1709,7 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
         efo_id: 'EFO:0000270',
         efo_term: 'asthma',
         max_phase_for_ind: 2,
+        refs: [],
         forms: [{ molecule_chembl_id: 'CHEMBL941', max_phase_for_ind: 2 }],
       },
       {
@@ -1711,6 +1718,7 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
         efo_id: null,
         efo_term: null,
         max_phase_for_ind: 1,
+        refs: [],
         forms: [{ molecule_chembl_id: 'CHEMBL1642', max_phase_for_ind: 1 }],
       },
     ]);
@@ -1848,6 +1856,27 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
     expect(info.indications_rows_fetched).toBe(3);
   });
 
+  it('uses the filtered row count as the bound when indications are truncated', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
+    const info = await new ChemblService({ ...config, maxPageSize: 1 }).getDrugInfo(
+      'CHEMBL1642',
+      ctx(),
+      { indicationPhaseMin: 4 },
+    );
+    expect(info).toMatchObject({
+      indication_phase_min: 4,
+      indications_status: 'truncated',
+      indications_rows_fetched: 1,
+      indications_total_count: 2,
+      indications: [
+        {
+          mesh_id: 'D015464',
+          forms: [{ molecule_chembl_id: 'CHEMBL1642', max_phase_for_ind: 4 }],
+        },
+      ],
+    });
+  });
+
   it('marks a page that held every row complete even when dedup shrinks it below the total', async () => {
     fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
     const info = await new ChemblService({ ...config, maxPageSize: 5 }).getDrugInfo(
@@ -1868,6 +1897,7 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
         target_chembl_id: 'CHEMBL2362997',
         mechanism_of_action: 'Muscle-type nicotinic acetylcholine receptor antagonist',
         action_type: 'ANTAGONIST',
+        refs: [],
       },
     ]);
     expect(info.mechanisms_status).toBe('complete');

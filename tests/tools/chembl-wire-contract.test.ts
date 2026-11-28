@@ -9,7 +9,7 @@
  *      before the handler runs, rather than silently stripped — a caller's typo
  *      surfaces as a typo instead of as a wrong answer. No tool on this server
  *      proxies arbitrary upstream query parameters, so none opts back out with
- *      `.passthrough()` / `.catchall()`; this asserts that for all nine.
+ *      `.passthrough()` / `.catchall()`; this asserts that for every registered tool.
  *   2. `canvas_id` INPUT fields advertise the minted id shape, so an impossible
  *      value is rejected at argument validation; the optional one also admits a
  *      blank, read as omitted (#45). The OUTPUT field stays a plain string, since
@@ -38,6 +38,7 @@ import { chemblGetAssay } from '@/mcp-server/tools/definitions/chembl-get-assay.
 import { chemblGetBioactivities } from '@/mcp-server/tools/definitions/chembl-get-bioactivities.tool.js';
 import { chemblGetDocuments } from '@/mcp-server/tools/definitions/chembl-get-documents.tool.js';
 import { chemblGetDrugInfo } from '@/mcp-server/tools/definitions/chembl-get-drug-info.tool.js';
+import { chemblSearchDrugs } from '@/mcp-server/tools/definitions/chembl-search-drugs.tool.js';
 import { chemblSearchMolecules } from '@/mcp-server/tools/definitions/chembl-search-molecules.tool.js';
 import { chemblSearchTargets } from '@/mcp-server/tools/definitions/chembl-search-targets.tool.js';
 import { initChemblService } from '@/services/chembl/chembl-service.js';
@@ -51,6 +52,7 @@ const TOOLS = [
   { def: chemblGetBioactivities, valid: { molecule_chembl_id: 'CHEMBL25' } },
   { def: chemblSearchTargets, valid: { accession: 'P00533' } },
   { def: chemblGetDrugInfo, valid: { molecule_chembl_id: 'CHEMBL941' } },
+  { def: chemblSearchDrugs, valid: { target_chembl_id: 'CHEMBL1862' } },
   { def: chemblGetAssay, valid: { assay_chembl_ids: ['CHEMBL674637'] } },
   { def: chemblGetDocuments, valid: { document_chembl_ids: ['CHEMBL3351701'] } },
   { def: chemblDataframeQuery, valid: { canvas_id: MINTED_CANVAS_ID, sql: 'SELECT 1' } },
@@ -303,6 +305,25 @@ describe('mock context stays aligned with the definition contract', () => {
 });
 
 describe('tool argument representation repairs', () => {
+  it.each([-1.01, 4.01])(
+    'rejects an out-of-range indication phase %s before I/O',
+    async (phase) => {
+      const result = await runToolContract(chemblGetDrugInfo, {
+        molecule_chembl_id: 'CHEMBL941',
+        indication_phase_min: phase,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_arguments' },
+        },
+      });
+      expect(contentText(result)).toContain('indication_phase_min');
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
   it('repairs a numeric limit string before querying and reports the parsed cap on both surfaces', async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ targets: [], page_meta: { total_count: 0, next: null } }),
@@ -335,8 +356,8 @@ describe('tool argument representation repairs', () => {
   });
 
   it('clamps a limit above the cap instead of rejecting it, and reports the applied cap on both surfaces', async () => {
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse({ targets: [], page_meta: { total_count: 0, next: null } }),
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(jsonResponse({ targets: [], page_meta: { total_count: 0, next: null } })),
     );
     const result = await runToolContract(chemblSearchTargets, { query: 'kinase', limit: 101 });
 
@@ -498,6 +519,18 @@ const ADVERTISED_FORMS = [
   },
   {
     def: chemblGetBioactivities,
+    field: 'assay_chembl_id',
+    admitted: ['chembl683040', ' CHEMBL683040 ', '', '   '],
+    refused: ['683040', 'CHEMBL', 'imatinib'],
+  },
+  {
+    def: chemblGetBioactivities,
+    field: 'document_chembl_id',
+    admitted: ['chembl1129035', ' CHEMBL1129035 ', '', '   '],
+    refused: ['1129035', 'CHEMBL', '10.1000/182'],
+  },
+  {
+    def: chemblGetBioactivities,
     field: 'assay_type',
     admitted: ['B', ' B ', 'b', 'binding', 'Binding', 'ADMET', 'adme', 'Unclassified', '', '  '],
     refused: ['X', 'bind', 'B F'],
@@ -623,6 +656,7 @@ describe('advertised input schemas admit every raw form the handlers normalize (
       return [def.name, { required, additionalProperties }];
     });
     expect(Object.fromEntries(advertised)).toEqual({
+      chembl_search_drugs: { required: undefined, additionalProperties: false },
       chembl_search_molecules: { required: undefined, additionalProperties: false },
       chembl_get_bioactivities: { required: undefined, additionalProperties: false },
       chembl_search_targets: { required: undefined, additionalProperties: false },

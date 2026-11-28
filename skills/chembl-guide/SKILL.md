@@ -4,7 +4,7 @@ description: Gates and workflows for the chembl_* bioactivity tools, covering pi
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -16,11 +16,11 @@ ChEMBL's curated measurements (compound × target × assay), plus the mechanisms
 
 ## Identifiers
 
-- **Target ID** comes from `chembl_search_targets` (accession, gene symbol, or name), a mechanism in `chembl_get_drug_info`, or any bioactivity row. For an ID already in hand, send it as `query` to read that one target's type, organism, and components, or read the `chembl://target/{chemblId}` resource.
+- **Target ID** comes from `chembl_search_targets` (accession, gene symbol, or name), a mechanism in `chembl_get_drug_info`, or any bioactivity row. For an ID already in hand, send it as `query` to read that one target's type, organism, and components, or read the `chembl://target/{chemblId}` resource. For a common name, use `query` with the organism and target type. `gene_symbol` matches a whole component synonym.
 - **Mechanism targets are not always proteins.** A drug's mechanism can name a fusion, complex, or family target: imatinib's names the Bcr/Abl fusion (a `CHIMERIC PROTEIN` target) beside single-protein ABL1, and each holds its own measurements. For the protein's data, resolve its gene to the `SINGLE PROTEIN` target too.
 - **Molecule ID in a row is the form that was measured.** In a target view a salt ranks as its own compound (imatinib mesylate's ABL1 measurements sit under the mesylate's ID, apart from imatinib's). Each row carries `parent_molecule_chembl_id`, the family parent (its own ID when the compound is the parent): before reporting a leaderboard, group on it to merge forms of one drug.
 - **Assay ID** comes from a row's `assay_chembl_id` and is read with `chembl_get_assay`, which takes up to 100 distinct IDs per call: the rest come back in `deferred_ids`, and an ID with no assay record in `not_found_ids`. The confidence score lives only there; neither the rows nor the staged table carry it.
-- **Document ID** comes from a row's or an assay's `document_chembl_id` and is read with `chembl_get_documents`, up to 100 distinct IDs per call under the same `deferred_ids` / `not_found_ids` contract. `doc_type` is `PUBLICATION`, `PATENT`, `DATASET`, or `BOOK`; every other field is null when ChEMBL records none (a patent usually carries only a title, year, and patent number), and `pubmed_id` is a digit string.
+- **Document ID** comes from a row's or an assay's `document_chembl_id` and is read with `chembl_get_documents`, up to 100 distinct IDs per call under the same `deferred_ids` / `not_found_ids` contract. `doc_type` is `PUBLICATION`, `PATENT`, `DATASET`, or `BOOK`; every other field is null when ChEMBL records none (a patent usually carries only a title, year, and patent number), and `pubmed_id` is a digit string. To read the measurements in one assay or source document, pass its ID back to `chembl_get_bioactivities`. Read both potency views for all measurements.
 
 ## Gates
 
@@ -32,7 +32,7 @@ ChEMBL's curated measurements (compound × target × assay), plus the mechanisms
 6. **Take selectivity ratios within one document.** One `standard_type` is not enough: assay conditions vary by paper. For imatinib, ABL1 versus KIT runs from over 100-fold in favor of ABL1 in one document to about 10-fold in favor of KIT in another. Pivot on rows that share `document_chembl_id` (a panel) and report each document's difference; one pChEMBL unit is 10-fold. Cite each document through `chembl_get_documents` (title, journal, year, PMID or DOI).
 7. **A truncated ranked table is the most potent prefix.** Under either `truncated_by` bound, the staged rows are the top of the potency order: a row-level top N is exact down to the table's minimum `pchembl_value`, but per-compound medians, counts, and hit rates over it skew potent. Before aggregating, narrow with `pchembl_value_min`, `variant`, or `assay_type` until `truncated` is false.
 8. **Check confidence before calling a value direct.** `chembl_get_assay` scores how exactly the assay's target is assigned: 9 is a direct single protein, 8 a homologous protein, 1 a non-molecular target such as a cell line, and 0 means ChEMBL has assigned no target yet, with `target_chembl_id` then a placeholder such as `Unchecked` or `ADMET`, not a measurement of a real target. The score is set per assay, so check it rather than infer it from the assay kind: ABL1 kinase-domain binding panels score 8, and EGFR's A431 cell assays score 8 or 9 depending on the assay. Shortlist first, then fetch the assays behind the rows you cite in one call (up to 100 IDs).
-9. **Phase 4 means it reached approval, for that indication, not that it is marketed now.** `chembl_get_drug_info` lists trial indications alongside approved ones: imatinib carries over a hundred, about ten at `max_phase_for_ind` 4. On molecules and indications alike, 4 is approved, 3 to 1 are trial phases, 0.5 is early phase 1, −1 is clinical with the phase unknown, and a null `max_phase` means no clinical record (ChEMBL records no 0). A withdrawn drug keeps 4: read `withdrawn`, `black_box_warning`, and `warnings` (type `Withdrawn` or `Black Box Warning`, with class, country, year, reason, and sources) before calling a phase-4 drug on the market. `withdrawn` is true when any form of the drug was pulled from a market in at least one country, so it can still be marketed elsewhere, and a null flag is unknown, not false (the notice says when the family read failed or was cut short).
+9. **Phase 4 means it reached approval, for that indication, not that it is marketed now.** `chembl_get_drug_info` lists trial indications alongside approved ones: set `indication_phase_min: 4` for the indications that reached approval. Read the merged indication’s `refs` for its underlying label or trial records. On molecules and indications alike, 4 is approved, 3 to 1 are trial phases, 0.5 is early phase 1, −1 is clinical with the phase unknown, and a null `max_phase` means no clinical record (ChEMBL records no 0). A withdrawn drug keeps 4: read `withdrawn`, `black_box_warning`, and `warnings` (type `Withdrawn` or `Black Box Warning`, with class, country, year, reason, and sources) before calling a phase-4 drug on the market. `withdrawn` is true when any form of the drug was pulled from a market in at least one country, so it can still be marketed elsewhere, and a null flag is unknown, not false (the notice says when the family read failed or was cut short).
 
 ## Workflows
 
@@ -52,6 +52,10 @@ ChEMBL's curated measurements (compound × target × assay), plus the mechanisms
 ### Drug → mechanism, indications, approval
 
 `chembl_get_drug_info` on any form returns the family's flags and lists with that form's own `max_phase` and `first_approval`: a salt or a deuterated analog can record a lower phase than its parent, so re-call with `parent_molecule_chembl_id` for the parent's. Read `max_phase` beside `withdrawn` and `warnings` (each warning names the form it is filed on), and the approved indications at phase 4 (Gate 9). Before chaining a mechanism's target into `chembl_get_bioactivities`, check whether it is a fusion or family target (Identifiers).
+
+### Target or disease → curated drugs
+
+Use `chembl_search_drugs` with the resolved target ID and an indication ID to find entries supported by both. A mechanism and an indication can be recorded on different forms of the same parent. Keep both form IDs when citing the evidence. Group on `parent_molecule_chembl_id` when counting drug families. Follow `nextCursor` even when an intermediate page has no matches.
 
 ### DataCanvas
 

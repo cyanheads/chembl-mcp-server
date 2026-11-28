@@ -24,6 +24,22 @@ import { getChemblService } from '@/services/chembl/chembl-service.js';
 /** The most targets one call returns; a larger `limit` is served at this cap. */
 const MAX_LIMIT = 100;
 
+/** Additional state carried only by the new, ordered name walks. */
+const namePositionSchema = z.discriminatedUnion('mode', [
+  z.object({
+    mode: z.literal('merged'),
+    preferredOffset: z.int().min(0),
+    synonymOffset: z.int().min(0),
+  }),
+  z.object({ mode: z.literal('preferred_only'), preferredOffset: z.int().min(0) }),
+]);
+
+const PREFERRED_ONLY_NOTICE =
+  'Component synonym search was unavailable when this walk started. Results and totalCount cover preferred-name matches only. Omit cursor to retry the full search.';
+
+const PREFERRED_COUNT_UNAVAILABLE_NOTICE =
+  'ChEMBL did not provide a preferred-name match count. Results cover preferred-name matches only and totalCount is the number shown. Additional matches may exist. Retry the search for a full result.';
+
 /** The filters a target search sent, as the handler resolved them. */
 interface SentFilters {
   accession: string | undefined;
@@ -125,14 +141,14 @@ const TargetSchema = z
 export const chemblSearchTargets = tool('chembl_search_targets', {
   title: 'chembl-search-targets',
   description:
-    'Resolve a protein/gene/UniProt accession to the ChEMBL target ID that chembl_get_bioactivities needs for the target→leads workflow. Supply at least one of accession (UniProt, e.g. P00533), gene_symbol (e.g. EGFR), or query (free-text name, or a ChEMBL target ID such as CHEMBL203 to read that one target); filter further by organism and target_type. Returns each target with its type, organism, and component UniProt accessions + gene symbols. A UniProt accession from the uniprot/protein server is the most precise input. A capped result carries nextCursor — pass it back as cursor with the same filters to read the next page.',
+    'Resolve the ChEMBL target ID for chembl_get_bioactivities. Supply accession (UniProt, e.g. P00533), gene_symbol (an exact component synonym such as EGFR), or query (a substring of the preferred name or a component synonym, or a ChEMBL target ID such as CHEMBL203). With gene_symbol, query narrows by preferred name. Filter further by organism and target_type. Results include target type, organism, component UniProt accessions and gene symbols. Pass nextCursor back as cursor with the same filters to continue.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: z
       .string()
       .optional()
       .describe(
-        'Free-text name match against the target preferred name, e.g. "kinase" or "growth factor receptor" — or a ChEMBL target ID in any case, e.g. "CHEMBL203", which returns that one target.',
+        'Case-insensitive substring of the preferred name or a component synonym, e.g. "COX-2". With gene_symbol, query matches preferred names only. A ChEMBL target ID in any case, e.g. "CHEMBL203", instead matches that one target.',
       ),
     accession: optionalCodeInput.describe(
       'UniProt accession of a target component, e.g. "P00533". The most precise resolver — from the uniprot/protein server.',
@@ -140,7 +156,9 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
     gene_symbol: z
       .string()
       .optional()
-      .describe('Gene symbol of a target component, e.g. "EGFR" (case-insensitive exact match).'),
+      .describe(
+        'Gene symbol or other recorded component synonym, e.g. "EGFR" or "COX-2" (case-insensitive exact match).',
+      ),
     organism: z
       .string()
       .optional()
@@ -178,7 +196,9 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
   enrichment: {
     totalCount: z
       .number()
-      .describe('Total targets matching the filters before the limit was applied.'),
+      .describe(
+        'Total distinct targets matching the filters before pagination. The notice discloses any preferred-name-only count or when ChEMBL supplied no total and this is the number shown.',
+      ),
     truncated: z.boolean().describe('True when the result was capped at the limit.'),
     shown: z.number().describe('Number of targets returned.'),
     cap: z.number().describe('The limit that was applied.'),
@@ -211,6 +231,12 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
       when: 'None of query, accession, or gene_symbol was supplied.',
       recovery:
         'Supply at least one: accession (UniProt, e.g. P00533), gene_symbol (e.g. EGFR), or query (free-text name or ChEMBL target ID).',
+    },
+    {
+      reason: 'invalid_cursor',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'A target name search cursor has invalid branch positions.',
+      recovery: 'Omit cursor to start again, or pass the previous nextCursor unchanged.',
     },
   ],
 
@@ -245,12 +271,26 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
      * dislikes and answers 200, so a corrupted cursor forwarded unchecked would
      * return page one dressed as a later page. `decodeCursor` throws InvalidParams
      * (-32602) — the code the MCP pagination spec mandates — and that propagates
-     * unwrapped. Only the offset is read back: `limit` stays this call's, so a
-     * client never has to re-send the page size to keep paging. A blank cursor
-     * counts as omitted.
+     * unwrapped. Versioned name cursors also carry the number of rows consumed
+     * from each branch. The current call sets the limit.
      */
     const cursor = input.cursor?.trim() || undefined;
-    const offset = cursor ? decodeCursor(cursor, ctx).offset : 0;
+    const state = cursor ? decodeCursor(cursor, ctx) : undefined;
+    const offset = state?.offset ?? 0;
+    let namePosition: z.infer<typeof namePositionSchema> | undefined;
+    if (state && 'targetNameV1' in state) {
+      const parsed = namePositionSchema.safeParse(state.targetNameV1);
+      if (!parsed.success) throw ctx.fail('invalid_cursor');
+      namePosition = parsed.data;
+      const { preferredOffset } = namePosition;
+      const valid =
+        namePosition.mode === 'merged'
+          ? preferredOffset <= offset &&
+            namePosition.synonymOffset <= offset &&
+            namePosition.synonymOffset >= offset - preferredOffset
+          : preferredOffset === offset;
+      if (!valid) throw ctx.fail('invalid_cursor');
+    }
     const page = await getChemblService().searchTargets(
       {
         query: nameQuery,
@@ -260,13 +300,19 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
         organism,
         targetType,
         limit,
-        offset,
+        offset: namePosition && nameQuery && !geneSymbol ? undefined : state?.offset,
+        namePosition,
       },
       ctx,
     );
 
     const nextOffset = offset + page.items.length;
     const hasMore = page.items.length > 0 && nextOffset < page.totalCount;
+    const nameNotice = page.preferredCountUnavailable
+      ? PREFERRED_COUNT_UNAVAILABLE_NOTICE
+      : page.namePosition?.mode === 'preferred_only'
+        ? PREFERRED_ONLY_NOTICE
+        : undefined;
 
     ctx.enrich.total(page.totalCount);
     /**
@@ -279,14 +325,20 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
         shown: page.items.length,
         cap: limit,
         // A clamped limit is already the maximum, so the default "raise the cap" advice would not hold.
-        ...(limitNotice && {
-          guidance: `${limitNotice} Showing ${page.items.length} of ${page.totalCount}; pass nextCursor back as cursor for the next page.`,
+        ...((limitNotice || nameNotice) && {
+          guidance: [
+            nameNotice,
+            limitNotice,
+            `Showing ${page.items.length} of ${page.totalCount}; pass nextCursor back as cursor for the next page.`,
+          ]
+            .filter(Boolean)
+            .join(' '),
         }),
       });
     } else {
       ctx.enrich({ truncated: false, shown: page.items.length, cap: limit });
-      let notice = limitNotice;
-      if (page.items.length === 0) {
+      let notice = [nameNotice, limitNotice].filter(Boolean).join(' ');
+      if (page.items.length === 0 && !nameNotice) {
         const filters = [
           accession && `accession="${accession}"`,
           geneSymbol && `gene_symbol="${geneSymbol}"`,
@@ -315,9 +367,14 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
      * contract. An empty page never mints one either: a cursor at the same offset
      * would not advance.
      */
+    const nextState = {
+      offset: nextOffset,
+      limit,
+      ...(page.namePosition && { targetNameV1: page.namePosition }),
+    };
     return {
       targets: page.items,
-      ...(hasMore && { nextCursor: encodeCursor({ offset: nextOffset, limit }) }),
+      ...(hasMore && { nextCursor: encodeCursor(nextState) }),
     };
   },
 

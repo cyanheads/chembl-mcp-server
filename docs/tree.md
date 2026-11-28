@@ -1,6 +1,6 @@
 # chembl-mcp-server - Directory Structure
 
-Generated on: 2026-11-11 16:47:04
+Generated on: 2026-11-28 00:48:45
 
 ```text
 chembl-mcp-server/
@@ -165,6 +165,7 @@ chembl-mcp-server/
 │   │   │       ├── chembl-get-bioactivities.tool.ts
 │   │   │       ├── chembl-get-documents.tool.ts
 │   │   │       ├── chembl-get-drug-info.tool.ts
+│   │   │       ├── chembl-search-drugs.tool.ts
 │   │   │       ├── chembl-search-molecules.tool.ts
 │   │   │       └── chembl-search-targets.tool.ts
 │   │   ├── input-normalization.ts
@@ -172,6 +173,8 @@ chembl-mcp-server/
 │   ├── services/
 │   │   ├── chembl/
 │   │   │   ├── chembl-service.ts
+│   │   │   ├── drug-search.ts
+│   │   │   ├── molecule-identifiers.ts
 │   │   │   └── types.ts
 │   │   └── canvas-accessor.ts
 │   └── index.ts
@@ -187,7 +190,8 @@ chembl-mcp-server/
 │   ├── services/
 │   │   ├── chembl-coercion.test.ts
 │   │   ├── chembl-service-fetch.test.ts
-│   │   └── chembl-service.test.ts
+│   │   ├── chembl-service.test.ts
+│   │   └── drug-search.test.ts
 │   ├── tools/
 │   │   ├── chembl-bioactivities-preview-limit.test.ts
 │   │   ├── chembl-bioactivities-spill-cap.test.ts
@@ -200,6 +204,7 @@ chembl-mcp-server/
 │   │   ├── chembl-input-gates.test.ts
 │   │   ├── chembl-query-types.test.ts
 │   │   ├── chembl-registration-gate.test.ts
+│   │   ├── chembl-search-drugs.tool.test.ts
 │   │   ├── chembl-search-molecules.tool.test.ts
 │   │   ├── chembl-search-targets.tool.test.ts
 │   │   └── chembl-wire-contract.test.ts

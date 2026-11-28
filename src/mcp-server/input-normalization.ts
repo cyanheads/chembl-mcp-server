@@ -12,15 +12,13 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
+import { CHEMBL_ID, INCHI_KEY } from '@/services/chembl/molecule-identifiers.js';
 
 /** A ChEMBL ID in any case, padded with whitespace: what a required ID input admits. */
 export const CHEMBL_ID_INPUT = /^\s*[Cc][Hh][Ee][Mm][Bb][Ll]\d+\s*$/;
 
 /** {@link CHEMBL_ID_INPUT} for an optional input, which also admits a blank (read as unset). */
 export const OPTIONAL_CHEMBL_ID_INPUT = /^\s*(?:[Cc][Hh][Ee][Mm][Bb][Ll]\d+\s*)?$/;
-
-const CHEMBL_ID = /^CHEMBL\d+$/;
-const INCHI_KEY = /^[A-Z]{14}-[A-Z]{10}-[A-Z]$/;
 
 /** Whether a normalized value is a ChEMBL ID — the only form a list filter on one matches. */
 export function isChemblId(value: string): boolean {

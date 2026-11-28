@@ -538,11 +538,15 @@ describe('chembl_search_molecules — exact-identifier queries', () => {
   }
   const firstUrl = () => String(fetchMock.mock.calls[0]?.[0]);
 
-  it('answers an InChIKey with the one matching compound and a total of 1', async () => {
+  it.each([
+    'BSYNRYMUTXBXSQ-UHFFFAOYSA-N',
+    'bsynrymutxbxsq-uhfffaoysa-n',
+    '  bSyNRymutxbxsq-UhfffAOYSA-n  ',
+  ])('answers InChIKey %j with the one matching compound and a total of 1', async (query) => {
     stub(aspirinRaw);
     const c = ctx();
     const result = await chemblSearchMolecules.handler(
-      chemblSearchMolecules.input.parse({ query: 'BSYNRYMUTXBXSQ-UHFFFAOYSA-N' }),
+      chemblSearchMolecules.input.parse({ query }),
       c,
     );
     expect(firstUrl()).toContain('/molecule/BSYNRYMUTXBXSQ-UHFFFAOYSA-N.json');

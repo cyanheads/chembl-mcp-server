@@ -201,6 +201,259 @@ function enrichmentOf(c: ReturnType<typeof ctx>) {
   return getEnrichment(c) as { notice?: string; appliedFilters?: { scope?: string } };
 }
 
+describe('chembl_get_bioactivities — assay and document scope (#58)', () => {
+  const assay = 'CHEMBL683040';
+  const document = 'CHEMBL1129035';
+  const scope = { assay_chembl_id: assay, document_chembl_id: document };
+
+  function scopedUpstream(rows: Record<string, unknown>[]): void {
+    fetchMock.mockImplementation((input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/molecule/CHEMBL1642.json')) {
+        return Promise.resolve(
+          jsonResponse({
+            molecule_chembl_id: 'CHEMBL1642',
+            molecule_hierarchy: { parent_chembl_id: 'CHEMBL941' },
+          }),
+        );
+      }
+      const params = url.searchParams;
+      const matched = rows.filter((row) => {
+        for (const key of [
+          ...Object.keys(scope),
+          'molecule_chembl_id',
+          'parent_molecule_chembl_id',
+          'target_chembl_id',
+        ]) {
+          if (params.has(key) && params.get(key) !== row[key]) return false;
+        }
+        const exact = params.get('standard_type');
+        const spelling = params.get('standard_type__iexact');
+        return (
+          (!exact || exact === row.standard_type) &&
+          (!spelling || spelling.toLowerCase() === String(row.standard_type).toLowerCase())
+        );
+      });
+      if (params.has('standard_type__iexact')) {
+        return Promise.resolve(jsonResponse({ activities: matched.slice(0, 1) }));
+      }
+      const potency = params.get('pchembl_value__isnull');
+      const view = matched.filter((row) => (row.pchembl_value == null) === (potency === 'true'));
+      return activityCorpus({ honest: matched.length, rows: view })(input, init);
+    });
+  }
+
+  async function contract(args: Record<string, unknown>) {
+    const result = await runToolContract(chemblGetBioactivities, args);
+    const text = result.content
+      .map((block) => (block.type === 'text' ? block.text : ''))
+      .join('\n');
+    return { ...result, text };
+  }
+
+  const corpus = [
+    ...[0, 1, 2].map((i) => ({ ...rawActivity(i), ...scope })),
+    ...[3, 4].map((i) => ({ ...rawNullActivity(i), ...scope })),
+    { ...rawActivity(5), ...scope, document_chembl_id: 'CHEMBL1' },
+    { ...rawNullActivity(6), ...scope, assay_chembl_id: 'CHEMBL2' },
+  ];
+
+  it('keeps the existing compound × target count and preview on both surfaces', async () => {
+    scopedUpstream(corpus);
+    const result = await contract({ molecule_chembl_id: 'CHEMBL1', target_chembl_id: 'CHEMBL203' });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 1,
+      activities: [{ activity_id: 1001 }],
+      appliedFilters: { scope: 'molecule CHEMBL1 × target CHEMBL203' },
+    });
+    expect(result.text).toContain('Scope: molecule CHEMBL1 × target CHEMBL203');
+  });
+
+  it.each([
+    [{ assay_chembl_id: ' chembl683040 ', document_chembl_id: ' ' }, `assay ${assay}`],
+    [{ document_chembl_id: ' chembl1129035 ', assay_chembl_id: '' }, `document ${document}`],
+  ])('accepts and normalizes an independent scope %j', async (args, description) => {
+    scopedUpstream(corpus);
+    const result = await contract(args);
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 6,
+      appliedFilters: { scope: description },
+    });
+    expect(result.text).toContain(`Scope: ${description}`);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['potency_ranked', [1000, 1001, 1002]],
+    ['null_potency', [1003, 1004]],
+  ])('walks %s with the full count across both views', async (potency_view, ids) => {
+    scopedUpstream(corpus);
+    const args = { ...scope, potency_view, limit: 1 };
+    const seen: number[] = [];
+    let cursor: string | undefined;
+    for (const id of ids) {
+      const result = await contract({ ...args, ...(cursor && { cursor }) });
+      const output = chemblGetBioactivities.output.parse(result.structuredContent);
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 5,
+        activities: [{ activity_id: id, ...scope }],
+        appliedFilters: { scope: `assay ${assay} × document ${document}` },
+      });
+      expect(result.text).toContain(`Scope: assay ${assay} × document ${document}`);
+      expect(result.text).toContain(`activity_id ${id}`);
+      expect(result.text).toContain('**5** measurements total');
+      seen.push(...output.activities.map((row) => row.activity_id));
+      cursor = output.nextCursor;
+      if (cursor) expect(result.text).toContain(`cursor="${cursor}"`);
+    }
+    expect(cursor).toBeUndefined();
+    expect(seen).toEqual(ids);
+    const past = await contract({ ...args, cursor: encodeCursor({ offset: 90, limit: 1 }) });
+    expect(past.structuredContent).toMatchObject({ totalCount: 5, activities: [] });
+    expect(past.text).toContain('starts past the end');
+  });
+
+  it('scopes the exact count, the empty page and the spelling lookup alike', async () => {
+    scopedUpstream([
+      { ...rawActivity(0), ...scope, standard_type: 'Kd' },
+      { ...rawActivity(1), ...scope, standard_type: 'KD', document_chembl_id: 'CHEMBL1' },
+    ]);
+    const result = await contract({ ...scope, standard_type: 'kd' });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 0,
+      activities: [],
+      notice: expect.stringContaining('Re-call with standard_type: "Kd".'),
+    });
+    expect(result.text).toContain('Re-call with standard_type: "Kd".');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const [url] of fetchMock.mock.calls) {
+      const params = new URL(String(url)).searchParams;
+      expect(params.get('assay_chembl_id')).toBe(assay);
+      expect(params.get('document_chembl_id')).toBe(document);
+    }
+  });
+
+  it('ANDs the new IDs with the molecule form or its resolved family and target', async () => {
+    const parent = { parent_molecule_chembl_id: 'CHEMBL941' };
+    scopedUpstream([
+      { ...rawActivity(0), ...scope, ...parent, molecule_chembl_id: 'CHEMBL1642' },
+      { ...rawActivity(1), ...scope, ...parent, molecule_chembl_id: 'CHEMBL941' },
+      { ...rawActivity(2), ...scope, ...parent, target_chembl_id: 'CHEMBL1' },
+      { ...rawActivity(3), ...scope, ...parent, assay_chembl_id: 'CHEMBL4' },
+      { ...rawActivity(4), ...scope, ...parent, document_chembl_id: 'CHEMBL5' },
+    ]);
+    const args = { ...scope, molecule_chembl_id: 'CHEMBL1642', target_chembl_id: 'CHEMBL203' };
+    const rest = `× target CHEMBL203 × assay ${assay} × document ${document}`;
+    const form = await contract(args);
+    expect(form.structuredContent).toMatchObject({
+      totalCount: 1,
+      activities: [{ activity_id: 1000 }],
+      appliedFilters: { scope: `molecule CHEMBL1642 ${rest}` },
+    });
+    expect(form.text).toContain(`Scope: molecule CHEMBL1642 ${rest}`);
+    const family = await contract({ ...args, include_alternate_forms: true });
+    const familyScope = `molecule CHEMBL1642 with its alternate forms (parent CHEMBL941) ${rest}`;
+    expect(family.structuredContent).toMatchObject({
+      totalCount: 2,
+      activities: [{ activity_id: 1000 }, { activity_id: 1001 }],
+      appliedFilters: { scope: familyScope },
+    });
+    expect(family.text).toContain(`Scope: ${familyScope}`);
+  });
+
+  it('stages scoped rows from both views on one canvas and discloses the row cap', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    const config = getServerConfig();
+    const originalCap = config.maxSpillRows;
+    config.maxSpillRows = 100;
+    onTestFinished(() => {
+      config.maxSpillRows = originalCap;
+    });
+    initChemblService({ ...config, maxPageSize: 25 });
+    const largeCorpus = [
+      { ...rawActivity(150), ...scope, assay_chembl_id: 'CHEMBL1', pchembl_value: '99' },
+      { ...rawNullActivity(151), ...scope, document_chembl_id: 'CHEMBL1' },
+      ...Array.from({ length: 120 }, (_, i) => ({ ...rawActivity(i), ...scope })),
+      ...Array.from({ length: 120 }, (_, i) => ({ ...rawNullActivity(200 + i), ...scope })),
+    ];
+    scopedUpstream(largeCorpus);
+
+    const ranked = await contract({ ...scope, limit: 2 });
+    const rankedOutput = chemblGetBioactivities.output.parse(ranked.structuredContent);
+    const unranked = await contract({
+      ...scope,
+      limit: 2,
+      potency_view: 'null_potency',
+      canvas_id: rankedOutput.canvas_id,
+    });
+    for (const [result, table, firstId] of [
+      [ranked, 'bioactivities', 1000],
+      [unranked, 'bioactivities_null_potency', 1200],
+    ] as const) {
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 240,
+        spilled: true,
+        canvas_id: rankedOutput.canvas_id,
+        table_name: table,
+        staged_row_count: 100,
+        truncated: true,
+        truncated_by: 'row_cap',
+        appliedFilters: { scope: `assay ${assay} × document ${document}` },
+      });
+      expect(result.text).toContain('truncated_by: row_cap');
+      expect(result.text).toContain('**240** measurements total');
+      expect(result.text).toContain(`Scope: assay ${assay} × document ${document}`);
+      expect(stagedIds(fake, rankedOutput.canvas_id, table)).toEqual(
+        Array.from({ length: 100 }, (_, i) => firstId + i),
+      );
+      for (const row of fake.canvases.get(rankedOutput.canvas_id ?? '')?.tables.get(table)?.rows ??
+        []) {
+        expect(row).toMatchObject(scope);
+      }
+    }
+  });
+
+  it('returns the empty result for a nonmatching pair of known scope IDs', async () => {
+    scopedUpstream(corpus);
+    const result = await contract({ assay_chembl_id: 'CHEMBL2', document_chembl_id: 'CHEMBL1' });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      activities: [],
+      totalCount: 0,
+      appliedFilters: { scope: 'assay CHEMBL2 × document CHEMBL1' },
+    });
+    expect(result.text).toContain('No measurements matched');
+    expect(result.text).toContain('Scope: assay CHEMBL2 × document CHEMBL1');
+  });
+
+  it('keeps the missing_filter recovery for all blank IDs', async () => {
+    const result = await contract({ assay_chembl_id: ' ', document_chembl_id: '' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          reason: 'missing_filter',
+          recovery: { hint: expect.stringContaining('assay_chembl_id, or document_chembl_id') },
+        },
+      },
+    });
+    expect(result.text).toContain('assay_chembl_id');
+    expect(result.text).toContain('document_chembl_id');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['assay_chembl_id', 'document_chembl_id'])('rejects an invalid %s', async (key) => {
+    const result = await contract({ ...scope, [key]: 'missing-prefix' });
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    });
+    expect(result.text).toContain(key);
+    expect(result.text).toContain('Must be a ChEMBL');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe('chembl_get_bioactivities — canvas disabled (preview only)', () => {
   it('caps the preview at the limit, marks spilled:false, and flags canvasDisabled', async () => {
     setCanvas(undefined);

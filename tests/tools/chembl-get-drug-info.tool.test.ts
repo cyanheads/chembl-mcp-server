@@ -75,6 +75,158 @@ beforeEach(() => {
   vi.stubGlobal('fetch', fetchMock);
 });
 
+it('omits phase narrowing and reads one unfiltered family indication page by default', async () => {
+  fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
+  const result = await runToolContract(chemblGetDrugInfo, { molecule_chembl_id: 'CHEMBL1642' });
+  expect(result.isError).toBeFalsy();
+  expect(result.structuredContent).toMatchObject({
+    indications_status: 'complete',
+    indications_rows_fetched: 5,
+    indications_total_count: 4,
+  });
+  const calls = fetchMock.mock.calls.map(([url]) => new URL(String(url)));
+  const indicationCalls = calls.filter((url) => url.pathname.endsWith('/drug_indication.json'));
+  expect(indicationCalls).toHaveLength(1);
+  expect(indicationCalls[0]?.searchParams.get('parent_molecule_chembl_id')).toBe('CHEMBL941');
+  expect(indicationCalls[0]?.searchParams.has('max_phase_for_ind__gte')).toBe(false);
+  expect(result.structuredContent).not.toHaveProperty('indication_phase_min');
+  expect(JSON.stringify(result.content)).not.toContain('indication_phase_min');
+});
+
+it('filters indication rows before merging forms and citations and renders the sources', async () => {
+  const [low, approved] = IMATINIB.indications;
+  const trial = {
+    ref_type: 'ClinicalTrials',
+    ref_id: 'NCT00000001,NCT00000002',
+    ref_url: 'https://clinicaltrials.gov/search?term=NCT00000001,NCT00000002',
+  };
+  const study = { ...trial, ref_url: 'https://clinicaltrials.gov/study/NCT00000001' };
+  const label = {
+    ref_type: 'DailyMed',
+    ref_id: 'primary',
+    ref_url: 'https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid=primary&view=full',
+  };
+  fetchMock.mockImplementation(
+    drugFamilyUpstream({
+      ...IMATINIB,
+      mechanisms: [{ ...IMATINIB.mechanisms[0], mechanism_refs: [label] }],
+      indications: [
+        { ...low, indication_refs: [{ ref_id: 'exclude-low' }] },
+        { ...approved, indication_refs: [trial] },
+        { ...approved, molecule_chembl_id: null, indication_refs: [trial, study, label] },
+      ],
+    }),
+  );
+  const result = await runToolContract(chemblGetDrugInfo, {
+    molecule_chembl_id: 'CHEMBL1642',
+    indication_phase_min: 4,
+  });
+  expect(result.isError).toBeFalsy();
+  expect(result.structuredContent).toMatchObject({
+    indication_phase_min: 4,
+    mechanisms: [{ refs: [label] }],
+    indications_status: 'complete',
+    indications_total_count: 1,
+    indications_rows_fetched: 2,
+    indications: [
+      {
+        max_phase_for_ind: 4,
+        forms: [{ molecule_chembl_id: 'CHEMBL1642', max_phase_for_ind: 4 }],
+        refs: [trial, study, label],
+      },
+    ],
+  });
+  const text = result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+  expect(text).toContain('indication_phase_min: 4');
+  expect(text).toContain(trial.ref_id);
+  expect(text).not.toContain('exclude-low');
+  const destinations: string[] = [];
+  const walker = new Parser().parse(text).walker();
+  for (let event = walker.next(); event; event = walker.next()) {
+    if (event.entering && event.node.type === 'link')
+      destinations.push(event.node.destination ?? '');
+  }
+  expect(destinations).toEqual([label.ref_url, trial.ref_url, study.ref_url, label.ref_url]);
+});
+
+it.each([
+  [-1, 3],
+  [0, 2],
+  [0.5, 1],
+])('uses the exact threshold %s and excludes null phases', async (phase, count) => {
+  fetchMock.mockImplementation(
+    drugFamilyUpstream({
+      ...IMATINIB,
+      indications: [null, -1, 0, 0.5].map((max_phase_for_ind, index) => ({
+        parent_molecule_chembl_id: 'CHEMBL941',
+        mesh_id: `D${index}`,
+        max_phase_for_ind,
+      })),
+    }),
+  );
+  const result = await runToolContract(chemblGetDrugInfo, {
+    molecule_chembl_id: 'CHEMBL941',
+    indication_phase_min: phase,
+  });
+  expect(result.isError).toBeFalsy();
+  expect(result.structuredContent).toMatchObject({
+    indication_phase_min: phase,
+    indications_total_count: count,
+    indications_rows_fetched: count,
+  });
+  const urls = fetchMock.mock.calls.map(([url]) => new URL(String(url)));
+  const indication = urls.find((url) => url.pathname.endsWith('/drug_indication.json'));
+  expect(indication?.searchParams.get('max_phase_for_ind__gte')).toBe(String(phase));
+  expect(JSON.stringify(result.content)).toContain(`indication_phase_min: ${phase}`);
+});
+
+it('explains filtered-empty indications even when mechanisms are empty', async () => {
+  fetchMock.mockImplementation(
+    drugFamilyUpstream({
+      ...IMATINIB,
+      mechanisms: [],
+      indications: IMATINIB.indications.slice(0, 1),
+    }),
+  );
+  const result = await runToolContract(chemblGetDrugInfo, {
+    molecule_chembl_id: 'CHEMBL941',
+    indication_phase_min: 4,
+  });
+  expect(result.structuredContent).toMatchObject({
+    indications: [],
+    indications_status: 'complete',
+    indications_total_count: 0,
+    indications_rows_fetched: 0,
+    notice: expect.stringContaining('No indications reached phase 4 or higher'),
+  });
+  const text = JSON.stringify(result.content);
+  expect(text).toContain('no indications reached phase 4 or higher');
+  expect(text).not.toContain('research compound');
+});
+
+it('keeps filtered counts unknown when ChEMBL fails to return indications', async () => {
+  const route = drugFamilyUpstream({ ...IMATINIB, mechanisms: [] });
+  fetchMock.mockImplementation((url: string) =>
+    new URL(url).pathname.endsWith('/drug_indication.json')
+      ? Promise.resolve(jsonResponse({}, 400))
+      : route(url),
+  );
+  const result = await runToolContract(chemblGetDrugInfo, {
+    molecule_chembl_id: 'CHEMBL941',
+    indication_phase_min: 4,
+  });
+  expect(result.structuredContent).toMatchObject({
+    indication_phase_min: 4,
+    indications: [],
+    indications_status: 'failed',
+    indications_failure: 'upstream_error',
+    indications_total_count: null,
+    indications_rows_fetched: null,
+  });
+  expect(JSON.stringify(result.content)).toContain('indications_status: failed');
+  expect(JSON.stringify(result.content)).not.toContain('no indications reached');
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -293,6 +445,7 @@ describe('chembl_get_drug_info — truncation disclosure (#6)', () => {
       efo_term: null,
       max_phase_for_ind: null,
       forms: [],
+      refs: [],
     });
     expect(result.indications[1]?.mesh_heading).toBeNull();
   });
@@ -502,6 +655,7 @@ describe('chembl_get_drug_info — the parent family (#36)', () => {
       efo_id: 'EFO:0000339',
       efo_term: 'chronic myelogenous leukemia',
       max_phase_for_ind: 4,
+      refs: [],
       forms: [
         { molecule_chembl_id: 'CHEMBL941', max_phase_for_ind: 2 },
         { molecule_chembl_id: 'CHEMBL1642', max_phase_for_ind: 4 },
@@ -736,12 +890,14 @@ describe('chembl_get_drug_info format()', () => {
     efo_term: 'pain',
     max_phase_for_ind: 4,
     forms: [{ molecule_chembl_id: 'CHEMBL25', max_phase_for_ind: 4 }],
+    refs: [],
   };
   const MECHANISM = {
     target_chembl_id: 'CHEMBL221',
     mechanism_of_action: 'Cyclooxygenase inhibitor',
     action_type: 'INHIBITOR',
     molecule_chembl_id: 'CHEMBL25',
+    refs: [],
   };
 
   it("renders each form's own phase, an unknown phase as —, and no forms as —", () => {
@@ -762,6 +918,7 @@ describe('chembl_get_drug_info format()', () => {
           efo_id: 'EFO:0000182',
           efo_term: 'hepatocellular carcinoma',
           max_phase_for_ind: 4,
+          refs: [],
           forms: [
             { molecule_chembl_id: 'CHEMBL1336', max_phase_for_ind: 4 },
             { molecule_chembl_id: 'CHEMBL4297490', max_phase_for_ind: 2 },
@@ -914,6 +1071,7 @@ describe('chembl_get_drug_info format()', () => {
         mechanism_of_action: strings.mechanism,
         action_type: strings.action,
         molecule_chembl_id: strings.form,
+        refs: [],
       },
     ],
     mechanisms_total_count: 1,
@@ -927,6 +1085,7 @@ describe('chembl_get_drug_info format()', () => {
         efo_term: strings.term,
         max_phase_for_ind: 4,
         forms: [{ molecule_chembl_id: strings.form, max_phase_for_ind: 4 }],
+        refs: [],
       },
     ],
     indications_total_count: 1,
@@ -960,10 +1119,12 @@ describe('chembl_get_drug_info format()', () => {
       '### Mechanisms of action',
       'mechanisms_status: complete | mechanisms_total_count: 1',
       '- Epidermal growth factor receptor erbB1 inhibitor (INHIBITOR) → target CHEMBL203 — recorded on CHEMBL939',
+      '  - no source recorded',
       '',
       '### Indications',
       'indications_status: complete | indications_total_count: 1 | indications_rows_fetched: 1',
       '- Carcinoma, Non-Small-Cell Lung [MeSH D002289] / EFO: non-small cell lung carcinoma [EFO:0003060] (max phase 4) — recorded on CHEMBL939 (phase 4)',
+      '  - no source recorded',
       '',
       '### Warnings',
       'warnings_status: complete | warnings_total_count: 0',
@@ -1000,9 +1161,11 @@ describe('chembl_get_drug_info format()', () => {
         'Mechanisms of action',
         'mechanisms_status: complete | mechanisms_total_count: 1',
         `${strings.mechanism} (${strings.action}) → target ${strings.target} — recorded on ${strings.form}`,
+        'no source recorded',
         'Indications',
         'indications_status: complete | indications_total_count: 1 | indications_rows_fetched: 1',
         `${strings.heading} [MeSH ${strings.meshId}] / EFO: ${strings.term} [${strings.efoId}] (max phase 4) — recorded on ${strings.form} (phase 4)`,
+        'no source recorded',
         'Warnings',
         'warnings_status: complete | warnings_total_count: 0',
         '— none recorded',
@@ -1438,6 +1601,6 @@ describe('chembl_get_drug_info — output field descriptions', () => {
     }
     expect(properties.max_phase?.description).toContain('A drug withdrawn from a market keeps 4');
     expect(properties.withdrawn?.description).toContain('in at least one country');
-    expect(chemblGetDrugInfo.description).toContain('A withdrawn drug keeps max_phase 4');
+    expect(chemblGetDrugInfo.description).toContain('Withdrawn drugs retain phase 4');
   });
 });

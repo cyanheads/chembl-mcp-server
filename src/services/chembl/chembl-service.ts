@@ -30,12 +30,15 @@ import {
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
+import { type DrugSearchOptions, type DrugSearchResult, searchDrugRecords } from './drug-search.js';
+import { CHEMBL_ID, INCHI_KEY } from './molecule-identifiers.js';
 import type {
   Activity,
   Assay,
   BatchLookup,
   Document,
   DrugInfo,
+  DrugReference,
   GetActivitiesOptions,
   Indication,
   ListFailure,
@@ -50,6 +53,7 @@ import type {
   StructureSearchOptions,
   Target,
   TargetComponent,
+  TargetPage,
   Warning,
 } from './types.js';
 
@@ -77,15 +81,6 @@ function toStringOrNull(value: unknown): string | null {
   const trimmed = value.trim();
   return trimmed === '' ? null : trimmed;
 }
-
-/**
- * A search query that is itself a unique identifier: a ChEMBL ID ("CHEMBL25") or
- * a standard InChIKey ("BSYNRYMUTXBXSQ-UHFFFAOYSA-N" — uppercase 14-10-1 blocks).
- * ChEMBL resolves both through the same by-resource lookup, so one test covers
- * both shapes. Anything else — including a lowercase or truncated variant — is
- * left to the fuzzy endpoint, which matches it case-insensitively.
- */
-const EXACT_MOLECULE_IDENTIFIER = /^(?:CHEMBL\d+|[A-Z]{14}-[A-Z]{10}-[A-Z])$/;
 
 /**
  * The hit ceilings of ChEMBL's capped search routes: `/molecule/search` stops at
@@ -404,6 +399,17 @@ function foldFamilyFlags(forms: readonly FormFlags[], everyForm: boolean): FormF
   };
 }
 
+/** A source citation as ChEMBL records it on a drug pharmacology row. */
+type RawDrugReference = Partial<DrugReference>;
+
+function normalizeDrugReferences(refs?: RawDrugReference[] | null): DrugReference[] {
+  return (refs ?? []).map((ref) => ({
+    ref_type: toStringOrNull(ref.ref_type),
+    ref_id: toStringOrNull(ref.ref_id),
+    ref_url: toStringOrNull(ref.ref_url),
+  }));
+}
+
 /** Raw upstream drug-warning row: exactly the fields {@link ChemblService.getWarnings} reads. */
 interface RawWarning {
   efo_id?: string | null;
@@ -412,11 +418,7 @@ interface RawWarning {
   warning_class?: string | null;
   warning_country?: string | null;
   warning_description?: string | null;
-  warning_refs?: Array<{
-    ref_id?: string | null;
-    ref_type?: string | null;
-    ref_url?: string | null;
-  }> | null;
+  warning_refs?: RawDrugReference[] | null;
   warning_type?: string | null;
   warning_year?: number | string | null;
 }
@@ -946,12 +948,43 @@ export class ChemblService {
     return { items, notFoundIds, deferredIds: distinct.slice(ID_LOOKUP_CAP) };
   }
 
+  /** Search curated mechanism and indication records on one upstream deadline. */
+  async searchDrugs(options: DrugSearchOptions, ctx: Context): Promise<DrugSearchResult> {
+    const deadline = new CallDeadline(CALL_DEADLINE_MS);
+    return await searchDrugRecords(
+      async (resource, params) => {
+        ctx.signal.throwIfAborted();
+        try {
+          return await this.fetchJson(
+            this.buildUrl(resource, params),
+            'ChemblService.searchDrugs',
+            ctx,
+            deadline,
+          );
+        } catch (error) {
+          if (!(error instanceof McpError)) throw error;
+          const rejectedFormLookup =
+            resource === 'molecule' && error.code === JsonRpcErrorCode.ValidationError;
+          if (error.code !== JsonRpcErrorCode.NotFound && !rejectedFormLookup) throw error;
+          throw serviceUnavailable(
+            'The ChEMBL drug search endpoint is currently unavailable.',
+            { reason: 'upstream_unavailable' },
+            { cause: error },
+          );
+        }
+      },
+      options,
+      this.maxPageSize,
+      ctx,
+    );
+  }
+
   // --- Molecules ---------------------------------------------------------
 
   /**
    * Name / ChEMBL ID / InChIKey search, routed by the shape of the query.
    *
-   * A query that IS a unique identifier ({@link EXACT_MOLECULE_IDENTIFIER}) goes
+   * A canonical ChEMBL ID or an InChIKey in any letter case goes
    * to {@link lookupMoleculeByIdentifier}. Everything else goes to the ChEMBL
    * Elasticsearch-backed `/molecule/search` endpoint, which matches names,
    * synonyms, and IDs in one query. Routing identifiers away from it is what
@@ -978,7 +1011,10 @@ export class ChemblService {
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
   ): Promise<MoleculePage> {
-    if (opts.maxPhaseMin === undefined && EXACT_MOLECULE_IDENTIFIER.test(opts.query)) {
+    if (
+      opts.maxPhaseMin === undefined &&
+      (CHEMBL_ID.test(opts.query) || INCHI_KEY.test(opts.query))
+    ) {
       return await this.lookupMoleculeByIdentifier(opts, ctx, deadline);
     }
     const params: Record<string, string | number | undefined> = {
@@ -1025,7 +1061,7 @@ export class ChemblService {
   ): Promise<MoleculePage> {
     const offset = opts.offset ?? 0;
     try {
-      const molecule = await this.getMolecule(opts.query, ctx, deadline);
+      const molecule = await this.getMolecule(opts.query.toUpperCase(), ctx, deadline);
       return {
         items: [molecule].slice(offset, offset + opts.limit),
         totalCount: 1,
@@ -1239,42 +1275,187 @@ export class ChemblService {
   // --- Targets -----------------------------------------------------------
 
   /**
-   * Resolve a protein/gene/UniProt accession → ChEMBL target. Accession and
-   * gene-symbol filters traverse the nested `target_components`; free-text `query`
-   * matches `pref_name`, and `targetChemblId` names one target on the same list
-   * route, so the other filters still AND with it upstream and an unknown ID is an
-   * empty page rather than the by-resource route's 404. `opts.offset` windows the
-   * match set as in {@link searchMolecules}, and carries the same caller-validates
-   * constraint.
+   * Resolve ChEMBL targets by exact identifiers or by name. New name walks merge
+   * preferred names and component synonyms. Explicit exact synonym filters and
+   * legacy cursors keep the original filtered list.
    */
   async searchTargets(
     opts: SearchTargetsOptions,
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
-  ): Promise<Page<Target>> {
+  ): Promise<TargetPage> {
+    const synonymKey = 'target_components__target_component_synonyms__component_synonym';
     const params: Record<string, string | number | undefined> = {
       limit: opts.limit,
       offset: opts.offset ?? 0,
     };
     if (opts.accession) params.target_components__accession = opts.accession;
     if (opts.geneSymbol) {
-      params.target_components__target_component_synonyms__component_synonym__iexact =
-        opts.geneSymbol;
+      params[`${synonymKey}__iexact`] = opts.geneSymbol;
     }
-    if (opts.query) params.pref_name__icontains = opts.query;
     if (opts.targetChemblId) params.target_chembl_id = opts.targetChemblId;
     if (opts.organism) params.organism__iexact = opts.organism;
     if (opts.targetType) params.target_type = opts.targetType;
 
-    const url = this.buildUrl('target', params);
-    const raw = await this.fetchJson<{ targets?: RawTarget[]; page_meta?: RawPageMeta }>(
-      url,
-      'ChemblService.searchTargets',
-      ctx,
-      deadline,
+    const fetchPage = async (
+      filters: typeof params,
+      {
+        request,
+        requestDeadline = deadline,
+        allowMissingTotal = false,
+      }: {
+        request?: JsonFetchOptions | undefined;
+        requestDeadline?: CallDeadline;
+        allowMissingTotal?: boolean;
+      } = {},
+    ): Promise<Page<RawTarget> & { countUnavailable: boolean }> => {
+      const raw = await this.fetchJson<{ targets?: RawTarget[]; page_meta?: RawPageMeta }>(
+        this.buildUrl('target', filters),
+        'ChemblService.searchTargets',
+        ctx,
+        requestDeadline,
+        request,
+      );
+      const items = raw.targets ?? [];
+      const totalCount = raw.page_meta?.total_count;
+      const countUnavailable = totalCount == null;
+      if (
+        (filters.order_by || filters.only) &&
+        (countUnavailable
+          ? !allowMissingTotal
+          : !Number.isSafeInteger(totalCount) || totalCount < 0)
+      ) {
+        throw serviceUnavailable('ChEMBL did not return a target match count.', {
+          reason: 'upstream_unavailable',
+          recovery: { hint: 'Retry the target search shortly.' },
+        });
+      }
+      return { items, totalCount: totalCount ?? items.length, countUnavailable };
+    };
+    const normalizePage = ({ items, totalCount }: Page<RawTarget>): TargetPage => ({
+      items: items.map((target) => this.normalizeTarget(target)),
+      totalCount,
+    });
+
+    const preferredFilter = { pref_name__icontains: opts.query };
+    if (!opts.query || opts.geneSymbol || opts.targetChemblId || opts.offset !== undefined) {
+      return normalizePage(await fetchPage({ ...params, ...preferredFilter }));
+    }
+
+    const position = opts.namePosition;
+    const preferredOffset = position?.preferredOffset ?? 0;
+    const ordered = { ...params, order_by: 'target_chembl_id' };
+    const preferredRequest = fetchPage(
+      { ...ordered, ...preferredFilter, offset: preferredOffset },
+      { allowMissingTotal: position === undefined },
     );
-    const items = (raw.targets ?? []).map((t) => this.normalizeTarget(t));
-    return { items, totalCount: raw.page_meta?.total_count ?? items.length };
+    const preferredOnly = (page: Awaited<ReturnType<typeof fetchPage>>): TargetPage => ({
+      ...normalizePage(page),
+      ...(page.countUnavailable && { preferredCountUnavailable: true }),
+      namePosition: {
+        mode: 'preferred_only',
+        preferredOffset: preferredOffset + page.items.length,
+      },
+    });
+    if (position?.mode === 'preferred_only') return preferredOnly(await preferredRequest);
+
+    const synonymFilter = { [`${synonymKey}__icontains`]: opts.query };
+    const synonymOffset = position?.synonymOffset ?? 0;
+    /** A fresh walk can use the preferred list if either extra request fails. */
+    const extraRequest = position ? undefined : { maxRetries: 0 };
+    const extraDeadline = position
+      ? deadline
+      : new CallDeadline(Math.min(8_000, deadline.remainingMs));
+    const extras = { request: extraRequest, requestDeadline: extraDeadline };
+    const [preferred, synonyms, overlap] = await Promise.allSettled([
+      preferredRequest,
+      fetchPage({ ...ordered, ...synonymFilter, offset: synonymOffset }, extras),
+      fetchPage(
+        {
+          ...params,
+          ...preferredFilter,
+          ...synonymFilter,
+          limit: 1,
+          offset: 0,
+          only: 'target_chembl_id',
+        },
+        extras,
+      ),
+    ]);
+    ctx.signal.throwIfAborted();
+    if (preferred.status === 'rejected') throw preferred.reason;
+    if (synonyms.status === 'rejected' || overlap.status === 'rejected') {
+      for (const branch of [synonyms, overlap]) {
+        if (branch.status !== 'rejected') continue;
+        const failure: unknown = branch.reason;
+        /** The preferred list accepted the input. A rejection here is for our derived lookup. */
+        if (
+          position &&
+          failure instanceof McpError &&
+          (failure.code === JsonRpcErrorCode.NotFound ||
+            failure.code === JsonRpcErrorCode.ValidationError)
+        ) {
+          throw serviceUnavailable(
+            'ChEMBL could not continue the target synonym search.',
+            {
+              reason: 'upstream_unavailable',
+              recovery: {
+                hint: 'Wait briefly and retry this page with the same cursor and filters.',
+              },
+            },
+            { cause: failure },
+          );
+        }
+        if (
+          position ||
+          !(failure instanceof McpError) ||
+          (failure.code !== JsonRpcErrorCode.ServiceUnavailable &&
+            failure.code !== JsonRpcErrorCode.Timeout &&
+            failure.code !== JsonRpcErrorCode.RateLimited &&
+            failure.code !== JsonRpcErrorCode.NotFound &&
+            failure.code !== JsonRpcErrorCode.ValidationError)
+        ) {
+          throw failure;
+        }
+      }
+      return preferredOnly(preferred.value);
+    }
+    if (preferred.value.countUnavailable) return preferredOnly(preferred.value);
+
+    /** One window per branch suffices: emitting a row consumes at most one row per branch. */
+    const items: RawTarget[] = [];
+    let preferredRead = 0;
+    let synonymRead = 0;
+    while (items.length < opts.limit) {
+      const a = preferred.value.items[preferredRead];
+      const b = synonyms.value.items[synonymRead];
+      if (a && b && a.target_chembl_id === b.target_chembl_id) {
+        items.push(a);
+        preferredRead++;
+        synonymRead++;
+      } else if (a && (!b || (a.target_chembl_id ?? '') < (b.target_chembl_id ?? ''))) {
+        items.push(a);
+        preferredRead++;
+      } else if (b) {
+        items.push(b);
+        synonymRead++;
+      } else {
+        break;
+      }
+    }
+
+    return {
+      ...normalizePage({
+        items,
+        totalCount:
+          preferred.value.totalCount + synonyms.value.totalCount - overlap.value.totalCount,
+      }),
+      namePosition: {
+        mode: 'merged',
+        preferredOffset: preferredOffset + preferredRead,
+        synonymOffset: synonymOffset + synonymRead,
+      },
+    };
   }
 
   /** Fetch a single target by ChEMBL target ID. */
@@ -1323,6 +1504,8 @@ export class ChemblService {
     if (opts.molecule?.scope === 'form') params.molecule_chembl_id = opts.molecule.id;
     if (opts.molecule?.scope === 'family') params.parent_molecule_chembl_id = opts.molecule.id;
     if (opts.targetChemblId) params.target_chembl_id = opts.targetChemblId;
+    if (opts.assayChemblId) params.assay_chembl_id = opts.assayChemblId;
+    if (opts.documentChemblId) params.document_chembl_id = opts.documentChemblId;
     if (opts.standardType) params.standard_type = opts.standardType;
     if (opts.pchemblValueMin !== undefined) params.pchembl_value__gte = opts.pchemblValueMin;
     if (opts.assayType) params.assay_type = opts.assayType;
@@ -1659,6 +1842,7 @@ export class ChemblService {
         target_chembl_id?: string | null;
         mechanism_of_action?: string | null;
         action_type?: string | null;
+        mechanism_refs?: RawDrugReference[] | null;
       }>;
       page_meta?: RawPageMeta;
     }>(url, 'ChemblService.getMechanisms', ctx, deadline);
@@ -1667,6 +1851,7 @@ export class ChemblService {
       target_chembl_id: toStringOrNull(m.target_chembl_id),
       mechanism_of_action: toStringOrNull(m.mechanism_of_action),
       action_type: toStringOrNull(m.action_type),
+      refs: normalizeDrugReferences(m.mechanism_refs),
     }));
     return {
       items,
@@ -1696,19 +1881,22 @@ export class ChemblService {
     parentChemblId: string,
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
+    phaseMin?: number,
   ): Promise<ListPage<Indication>> {
     const url = this.buildUrl('drug_indication', {
       parent_molecule_chembl_id: parentChemblId,
+      max_phase_for_ind__gte: phaseMin,
       limit: this.maxPageSize,
     });
     const raw = await this.fetchJson<{
       drug_indications?: Array<{
         efo_id?: string | null;
         efo_term?: string | null;
-        max_phase_for_ind?: string | null;
+        max_phase_for_ind?: number | string | null;
         mesh_heading?: string | null;
         mesh_id?: string | null;
         molecule_chembl_id?: string | null;
+        indication_refs?: RawDrugReference[] | null;
       }>;
       page_meta?: RawPageMeta;
     }>(url, 'ChemblService.getIndications', ctx, deadline);
@@ -1716,7 +1904,7 @@ export class ChemblService {
     /** The higher of two phases, an unknown phase yielding to a known one. */
     const higher = (a: number | null, b: number | null) =>
       a === null ? b : b === null ? a : Math.max(a, b);
-    const byPair = new Map<string, Indication>();
+    const byPair = new Map<string, { indication: Indication; refsSeen: Set<string> }>();
     const items: Indication[] = [];
     for (const row of rows) {
       const meshId = toStringOrNull(row.mesh_id);
@@ -1724,20 +1912,29 @@ export class ChemblService {
       const form = toStringOrNull(row.molecule_chembl_id);
       const phase = toNumberOrNull(row.max_phase_for_ind);
       const key = meshId === null && efoId === null ? undefined : `${meshId} ${efoId}`;
-      let indication = key === undefined ? undefined : byPair.get(key);
-      if (indication) {
-        indication.max_phase_for_ind = higher(indication.max_phase_for_ind, phase);
+      let group = key === undefined ? undefined : byPair.get(key);
+      if (group) {
+        group.indication.max_phase_for_ind = higher(group.indication.max_phase_for_ind, phase);
       } else {
-        indication = {
+        const indication: Indication = {
           mesh_id: meshId,
           mesh_heading: toStringOrNull(row.mesh_heading),
           efo_id: efoId,
           efo_term: toStringOrNull(row.efo_term),
           max_phase_for_ind: phase,
           forms: [],
+          refs: [],
         };
-        if (key !== undefined) byPair.set(key, indication);
+        group = { indication, refsSeen: new Set() };
+        if (key !== undefined) byPair.set(key, group);
         items.push(indication);
+      }
+      const { indication, refsSeen } = group;
+      for (const ref of normalizeDrugReferences(row.indication_refs)) {
+        const refKey = JSON.stringify([ref.ref_type, ref.ref_id, ref.ref_url]);
+        if (refsSeen.has(refKey)) continue;
+        refsSeen.add(refKey);
+        indication.refs.push(ref);
       }
       if (form === null) continue;
       const recorded = indication.forms.find((f) => f.molecule_chembl_id === form);
@@ -1786,11 +1983,7 @@ export class ChemblService {
       efo_id: toStringOrNull(row.efo_id),
       efo_term: toStringOrNull(row.efo_term),
       molecule_chembl_id: toStringOrNull(row.molecule_chembl_id),
-      refs: (row.warning_refs ?? []).map((ref) => ({
-        ref_type: toStringOrNull(ref.ref_type),
-        ref_id: toStringOrNull(ref.ref_id),
-        ref_url: toStringOrNull(ref.ref_url),
-      })),
+      refs: normalizeDrugReferences(row.warning_refs),
     }));
     return {
       items,
@@ -1901,7 +2094,10 @@ export class ChemblService {
   async getDrugInfo(
     moleculeChemblId: string,
     ctx: Context,
-    deadline = new CallDeadline(CALL_DEADLINE_MS),
+    {
+      deadline = new CallDeadline(CALL_DEADLINE_MS),
+      indicationPhaseMin,
+    }: { deadline?: CallDeadline; indicationPhaseMin?: number | undefined } = {},
   ): Promise<DrugInfo> {
     const { firstApproval, flags, molecule } = await this.getMoleculeApproval(
       moleculeChemblId,
@@ -1911,7 +2107,7 @@ export class ChemblService {
     const parent = molecule.parent_chembl_id;
     const [mechanisms, indications, warnings, familyForms] = await Promise.allSettled([
       this.getMechanisms(parent, ctx, deadline),
-      this.getIndications(parent, ctx, deadline),
+      this.getIndications(parent, ctx, deadline, indicationPhaseMin),
       this.getWarnings(parent, ctx, deadline),
       this.getFamilyFlags(parent, ctx, deadline),
     ]);
@@ -1936,6 +2132,7 @@ export class ChemblService {
       mechanisms_status: mechanismList.status,
       mechanisms_total_count: mechanismList.totalCount,
       mechanisms_failure: mechanismList.failure,
+      ...(indicationPhaseMin !== undefined && { indication_phase_min: indicationPhaseMin }),
       indications: indicationList.items,
       indications_status: indicationList.status,
       indications_total_count: indicationList.totalCount,

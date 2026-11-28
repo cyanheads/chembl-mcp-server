@@ -1,6 +1,6 @@
 /**
  * @fileoverview Tests for the handler-level input gates that Zod can't express:
- * the bioactivity at-least-one molecule/target gate and the search "at least one
+ * the bioactivity scope gate and the search "at least one
  * input" gates. Every rejecting case fires before any upstream call, so no network
  * is involved. The one accepting case — both bioactivity IDs together — has to run
  * past the gate to prove it was let through, so it stubs `fetch`.
