@@ -355,9 +355,10 @@ deduplication; a truncated one reports the upstream row total, for indications a
 distinct pairs. `indications_rows_fetched` carries the rows the page held: each row not fetched adds
 at most one indication, so the truncation notice bounds the missing indications by total minus rows
 fetched, and marks each shown indication's phase and forms as lower bounds. A list the caller left
-out of `sections` is a fourth cause of an empty `truncated` list: the array is empty, `*_total_count`
-is the rows ChEMBL records for it (`indications_rows_fetched` 0), and the notice names the list and its
-count instead of blaming the page cap; one that records nothing is `complete` at 0. The `content[]`
+out of `sections` is a fourth cause of an empty array: it was counted, not read, so it reports
+`truncated` with `*_total_count` the rows ChEMBL records for it (`indications_rows_fetched` 0), or
+`complete` at 0 when it records none, and the notice names the list and its count instead of blaming
+the page cap. The `content[]`
 line of an empty `truncated` list names no cause and defers to the notice: `format()` cannot see
 `sections`, and a full read whose total outran an empty page is empty and `truncated` too. Each list is one request at `CHEMBL_MAX_PAGE_SIZE` rather than a page walk: a family's
 indication rows run to the low hundreds at the extreme (211 for metformin's, the largest observed), which
