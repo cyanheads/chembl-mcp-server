@@ -3,7 +3,8 @@
  * name + structure search happy paths through a stubbed upstream, exact-identifier
  * queries routed to the by-resource lookup, the empty-result notice, truncation
  * enrichment at the limit boundary, cursor pagination, ChEMBL's search ceilings
- * (#42), an unparseable SMILES as invalid_structure (#43), the limit clamp (#41),
+ * (#42), an unparseable SMILES as invalid_structure (#43), an exact structure
+ * search with no match as an empty page (#64), the limit clamp (#41),
  * each row's parent_chembl_id (#37), and the pure format() — null fields render as
  * "—"/(unnamed), the similarity line appears only on a search_type=similarity
  * result, SMILES render as code spans (#40), and upstream text renders inert (#44).
@@ -1288,6 +1289,69 @@ describe('chembl_search_molecules — exact structure search and the cursor offs
       totalCount: 1,
       notice: `That cursor starts past the end of the 1 compounds matching exact structure "${IMATINIB_SMILES}" — the walk is complete.`,
     });
+  });
+});
+
+/**
+ * ChEMBL answers an exact structure lookup with one empty 404 for a structure it
+ * does not hold, a SMILES it cannot read, and a compound it holds written other
+ * than its canonical SMILES (#64). The miss is an empty page whose notice claims
+ * only what the 404 shows and points at the search that tells the causes apart.
+ */
+describe('chembl_search_molecules — an exact structure search with no match (#64)', () => {
+  /** Aspirin (CHEMBL25), written other than ChEMBL's canonical CC(=O)Oc1ccccc1C(=O)O. */
+  const ASPIRIN_REWRITTEN = 'OC(=O)c1ccccc1OC(C)=O';
+  const MISS_HEAD = `No compound in ChEMBL has the canonical SMILES "${ASPIRIN_REWRITTEN}"`;
+  const MISS_TAIL =
+    'An exact search matches ChEMBL\'s canonical SMILES, so a compound ChEMBL holds misses when written another way, and so does a SMILES ChEMBL cannot read. Run search_type "similarity" with similarity_threshold 100 to tell these apart: it finds the compound however it is written, beside any other compound sharing its fingerprint (compare each hit\'s canonical_smiles), and fails a SMILES ChEMBL cannot read as invalid_structure.';
+
+  it.each([
+    ['with no filter', {}, `${MISS_HEAD}. ${MISS_TAIL}`],
+    [
+      'under max_phase_min, never advising a retry without it',
+      { max_phase_min: 4 },
+      `${MISS_HEAD}, so max_phase_min=4 had nothing to filter. ${MISS_TAIL}`,
+    ],
+    [
+      'on a cursor past the start',
+      { limit: 3, cursor: encodeCursor({ offset: 3, limit: 3 }) },
+      `${MISS_HEAD}. ${MISS_TAIL}`,
+    ],
+  ])(
+    'answers a miss %s with an empty page and the notice on both surfaces',
+    async (_label, extra, notice) => {
+      const requests = stubStructureUpstream({});
+      const result = await runToolContract(
+        chemblSearchMolecules,
+        { search_type: 'exact', structure: ASPIRIN_REWRITTEN, ...extra },
+        { context: { tenantId: 'default' } },
+      );
+      expect(result.isError).toBeFalsy();
+      expect(requests).toHaveLength(1);
+      expect(result.structuredContent).toMatchObject({
+        molecules: [],
+        totalCount: 0,
+        totalCountCapped: false,
+        truncated: false,
+        notice,
+      });
+      expect(result.structuredContent).not.toHaveProperty('nextCursor');
+      const lines = result.content
+        .map((b) => (b.type === 'text' ? b.text : ''))
+        .join('\n')
+        .split('\n');
+      expect(lines).toContain('No matching compounds.');
+      expect(lines).toContain(`> ${notice}`);
+    },
+  );
+
+  it('declares no not_found reason, which no input reaches', () => {
+    expect(chemblSearchMolecules.errors?.map((e) => e.reason)).not.toContain('not_found');
+  });
+
+  it("describes exact as matching ChEMBL's canonical SMILES", () => {
+    const describe = chemblSearchMolecules.input.shape.search_type.description ?? '';
+    expect(describe).toContain("exact = matches ChEMBL's canonical SMILES");
   });
 });
 

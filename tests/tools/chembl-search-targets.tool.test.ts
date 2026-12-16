@@ -2,7 +2,9 @@
  * @fileoverview Behavior tests for chembl_search_targets beyond the input gate:
  * the happy path through a stubbed upstream, the empty-result notice that echoes
  * the filters, truncation enrichment, input normalization (#41: uppercased codes,
- * the limit clamp), cursor pagination, and the pure format() rendering components
+ * the limit clamp), the name walk's fallback to preferred-name matches and where
+ * a continuation fails instead, a 404 on the /target route as an outage rather
+ * than not_found, cursor pagination, and the pure format() rendering components
  * and gene symbols (with — fallbacks) and upstream text as recorded (#44).
  * @module tests/tools/chembl-search-targets.tool
  */
@@ -13,7 +15,7 @@ import { decodeCursor, encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getServerConfig } from '@/config/server-config.js';
 import { chemblSearchTargets } from '@/mcp-server/tools/definitions/chembl-search-targets.tool.js';
-import { initChemblService } from '@/services/chembl/chembl-service.js';
+import { CALL_DEADLINE_MS, initChemblService } from '@/services/chembl/chembl-service.js';
 import { markupNodes, parseMarkdown } from '../_commonmark.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -507,11 +509,24 @@ describe('chembl_search_targets — a target ID as query, and the zero-hit notic
     expect(signals.every((signal) => signal.aborted)).toBe(true);
   });
 
+  /**
+   * A fresh walk falls back on every failure an upstream request sanitizes to —
+   * upstream_unavailable (503), not_found (404), invalid_query (400, 422),
+   * rate_limited (429), upstream_timeout (504) — on either secondary lookup.
+   */
   it.each([
     ['synonyms', 503],
     ['overlap', 503],
     ['synonyms', 404],
+    ['overlap', 404],
+    ['synonyms', 400],
+    ['overlap', 400],
+    ['synonyms', 422],
     ['overlap', 422],
+    ['synonyms', 429],
+    ['overlap', 429],
+    ['synonyms', 504],
+    ['overlap', 504],
   ])('discloses preferred-only results if the %s request returns %s', async (failure, status) => {
     fetchMock.mockImplementation((input: string | URL) => {
       const params = new URL(String(input)).searchParams;
@@ -571,6 +586,78 @@ describe('chembl_search_targets — a target ID as query, and the zero-hit notic
       ]),
     );
   });
+
+  /**
+   * A continuation never falls back: its cursor carries merged positions. A 404 or
+   * a rejection on one secondary lookup is the derived lookup's, so it fails as an
+   * outage to retry with the same cursor; every other failure fails the page as
+   * itself once its retries are spent.
+   */
+  it.each([
+    [
+      'synonyms',
+      404,
+      JsonRpcErrorCode.ServiceUnavailable,
+      'upstream_unavailable',
+      'retry this page',
+    ],
+    [
+      'overlap',
+      404,
+      JsonRpcErrorCode.ServiceUnavailable,
+      'upstream_unavailable',
+      'retry this page',
+    ],
+    [
+      'overlap',
+      400,
+      JsonRpcErrorCode.ServiceUnavailable,
+      'upstream_unavailable',
+      'retry this page',
+    ],
+    ['synonyms', 429, JsonRpcErrorCode.RateLimited, 'rate_limited', 'Wait a few seconds'],
+    [
+      'overlap',
+      503,
+      JsonRpcErrorCode.ServiceUnavailable,
+      'upstream_unavailable',
+      'ChEMBL may be down',
+    ],
+    ['synonyms', 504, JsonRpcErrorCode.Timeout, 'upstream_timeout', 'narrow the query'],
+  ] as const)(
+    'fails a merged continuation without falling back if the %s request returns %s',
+    async (failure, status, code, reason, hint) => {
+      stubTargetUpstream();
+      const first = await call({ query: 'COX-2', limit: 1 });
+      const cursor = first.structured.nextCursor;
+      if (typeof cursor !== 'string') throw new Error('Expected a merged continuation');
+      fetchMock.mockImplementation((input: string | URL) => {
+        const params = new URL(String(input)).searchParams;
+        const isOverlap = params.has('pref_name__icontains') && params.has(synonymContains);
+        const isSynonym = !isOverlap && params.has(synonymContains);
+        return Promise.resolve(
+          (failure === 'overlap' ? isOverlap : isSynonym)
+            ? jsonResponse({}, status)
+            : jsonResponse({ targets: [TARGETS[5]], page_meta: { total_count: 2 } }),
+        );
+      });
+      vi.useFakeTimers();
+      try {
+        const pending = runToolContract(chemblSearchTargets, { query: 'COX-2', limit: 1, cursor });
+        await vi.advanceTimersByTimeAsync(CALL_DEADLINE_MS);
+        const result = await pending;
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({ error: { code, data: { reason } } });
+        expect(result.content).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'text', text: expect.stringContaining(hint) }),
+          ]),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('bounds stalled secondary lookups on a fresh page and returns the preferred match', async () => {
     vi.useFakeTimers();
@@ -646,6 +733,38 @@ describe('chembl_search_targets — a target ID as query, and the zero-hit notic
     expect(structured.notice).toBe(
       'No target matched query="CHEMBL999999991" (a ChEMBL target ID). Verify the target ID.',
     );
+  });
+
+  /**
+   * The /target list route answers no match with an empty 200 page, so a 404 from
+   * it is the route gone: an outage on both surfaces, never a not_found whose
+   * recovery sends the caller back to this search.
+   */
+  it.each([
+    ['a target-ID query', { query: 'CHEMBL203' }],
+    ['a name query', { query: 'COX-2' }],
+  ])(
+    'fails %s the /target route answers with 404 as upstream_unavailable',
+    async (_label, input) => {
+      fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({}, 404)));
+      const result = await runToolContract(chemblSearchTargets, input);
+      const hint =
+        'Retry shortly. If it persists, ChEMBL may be down (ChemblService.searchTargets).';
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_unavailable', recovery: { hint } },
+        },
+      });
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(text).toContain(`Recovery: ${hint}`);
+      expect(text).toContain('(reason upstream_unavailable');
+    },
+  );
+
+  it('declares no not_found, which no input reaches', () => {
+    expect(chemblSearchTargets.errors?.map((entry) => entry.reason)).not.toContain('not_found');
   });
 
   it.each(['kinase', 'CHEMBL', 'CHEMBL203 kinase', 'chembl-203'])(

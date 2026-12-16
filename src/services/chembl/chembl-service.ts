@@ -233,6 +233,24 @@ export function sanitizeUpstreamError(
 }
 
 /**
+ * The error to throw for a failed request to a list or search route: a sanitized
+ * `notFound` becomes the outage it is, since those routes answer no match with an
+ * empty 200 page, so a 404 means the route itself is missing — never a miss the
+ * caller can fix by changing the input. Every other failure passes through as is.
+ */
+function listRouteFailure(err: unknown, operation: string): unknown {
+  if (!(err instanceof McpError && err.code === JsonRpcErrorCode.NotFound)) return err;
+  return serviceUnavailable(
+    'The ChEMBL API is currently unavailable.',
+    {
+      reason: 'upstream_unavailable',
+      recovery: { hint: `Retry shortly. If it persists, ChEMBL may be down (${operation}).` },
+    },
+    { cause: err },
+  );
+}
+
+/**
  * The time budget for one tool or resource call's upstream requests, every
  * attempt and backoff included. MCP SDK clients give up on a request at 60 s by
  * default whatever this server's per-attempt timeout is, so the budget is a fixed
@@ -435,6 +453,23 @@ const WARNING_FIELDS = Object.keys({
   warning_type: true,
   warning_year: true,
 } satisfies Record<keyof RawWarning, true>);
+
+/** The lists {@link ChemblService.getDrugInfo} can return, in the order it returns them. */
+export const DRUG_INFO_SECTIONS = ['mechanisms', 'indications', 'warnings'] as const;
+
+/** One list {@link ChemblService.getDrugInfo} can return. */
+export type DrugInfoSection = (typeof DRUG_INFO_SECTIONS)[number];
+
+/**
+ * Each drug-info list's ChEMBL resource, and the row ID a count-only read of it
+ * names alone through `only=`: ChEMBL keeps `page_meta.total_count` under `only=`,
+ * so the count costs one row of one field.
+ */
+const DRUG_INFO_LISTS = {
+  mechanisms: { resource: 'mechanism', idField: 'mec_id' },
+  indications: { resource: 'drug_indication', idField: 'drugind_id' },
+  warnings: { resource: 'drug_warning', idField: 'warning_id' },
+} as const satisfies Record<DrugInfoSection, { idField: string; resource: string }>;
 
 /** Raw upstream activity record: exactly the fields {@link normalizeActivity} reads. */
 export interface RawActivity {
@@ -878,6 +913,21 @@ export class ChemblService {
     }
   }
 
+  /** {@link fetchJson} for a list or search route: a 404 fails as the outage it is ({@link listRouteFailure}). */
+  private async fetchList<T>(
+    url: string,
+    operation: string,
+    ctx: Context,
+    deadline: CallDeadline,
+    request?: JsonFetchOptions,
+  ): Promise<T> {
+    try {
+      return await this.fetchJson<T>(url, operation, ctx, deadline, request);
+    } catch (err) {
+      throw listRouteFailure(err, operation);
+    }
+  }
+
   /**
    * Look records of one entity up by ChEMBL ID in a single list request — the
    * batch contract every by-ID-list tool shares. `ids` arrive canonical (trimmed
@@ -891,7 +941,8 @@ export class ChemblService {
    * record of that entity for, so records go back in request order and misses are
    * the looked-up IDs no record matched. An upstream failure fails the lookup
    * whole: one request leaves no per-ID failure to report. A 404 on the request
-   * is that failure too (`upstream_unavailable`), never a not-found.
+   * is that failure too (`upstream_unavailable`, {@link listRouteFailure}), never
+   * a not-found.
    */
   private async lookupByChemblIds<
     E extends string,
@@ -911,28 +962,12 @@ export class ChemblService {
       limit: looked.length,
       only: lookup.fields.join(','),
     });
-    let body: Partial<Record<`${E}s`, Raw[]>>;
-    try {
-      body = await this.fetchJson<Partial<Record<`${E}s`, Raw[]>>>(
-        url,
-        lookup.operation,
-        ctx,
-        deadline,
-      );
-    } catch (err) {
-      // A miss is an ID dropped from a 200, so a 404 is the list endpoint itself gone.
-      if (!(err instanceof McpError && err.code === JsonRpcErrorCode.NotFound)) throw err;
-      throw serviceUnavailable(
-        'The ChEMBL API is currently unavailable.',
-        {
-          reason: 'upstream_unavailable',
-          recovery: {
-            hint: `Retry shortly. If it persists, ChEMBL may be down (${lookup.operation}).`,
-          },
-        },
-        { cause: err },
-      );
-    }
+    const body = await this.fetchList<Partial<Record<`${E}s`, Raw[]>>>(
+      url,
+      lookup.operation,
+      ctx,
+      deadline,
+    );
     const byId = new Map<string, Raw>();
     for (const raw of body[`${lookup.entity}s` as const] ?? []) {
       const id = toStringOrNull(raw[idField]);
@@ -948,7 +983,10 @@ export class ChemblService {
     return { items, notFoundIds, deferredIds: distinct.slice(ID_LOOKUP_CAP) };
   }
 
-  /** Search curated mechanism and indication records on one upstream deadline. */
+  /**
+   * Search curated mechanism and indication records on one upstream deadline. The
+   * first {@link ID_LOOKUP_CAP} distinct targets are searched, the rest deferred.
+   */
   async searchDrugs(options: DrugSearchOptions, ctx: Context): Promise<DrugSearchResult> {
     const deadline = new CallDeadline(CALL_DEADLINE_MS);
     return await searchDrugRecords(
@@ -968,13 +1006,18 @@ export class ChemblService {
           if (error.code !== JsonRpcErrorCode.NotFound && !rejectedFormLookup) throw error;
           throw serviceUnavailable(
             'The ChEMBL drug search endpoint is currently unavailable.',
-            { reason: 'upstream_unavailable' },
+            {
+              reason: 'upstream_unavailable',
+              recovery: {
+                hint: 'Retry shortly. If it persists, ChEMBL may be down (ChemblService.searchDrugs).',
+              },
+            },
             { cause: error },
           );
         }
       },
       options,
-      this.maxPageSize,
+      { maxPageSize: this.maxPageSize, targetCap: ID_LOOKUP_CAP },
       ctx,
     );
   }
@@ -1004,7 +1047,9 @@ export class ChemblService {
    * bad offset would return page one labelled as some later page.
    *
    * A fuzzy-path total equal to {@link NAME_SEARCH_CEILING} is flagged
-   * `totalCountCapped`, and passed through unchanged.
+   * `totalCountCapped`, and passed through unchanged. The fuzzy endpoint answers
+   * no match with an empty page, so a 404 from it fails as `upstream_unavailable`
+   * ({@link listRouteFailure}).
    */
   async searchMolecules(
     opts: SearchMoleculesOptions,
@@ -1026,9 +1071,10 @@ export class ChemblService {
       params.max_phase__gte = opts.maxPhaseMin;
     }
     const url = this.buildUrl('molecule/search', params);
-    const raw = await this.fetchJson<{ molecules?: RawMolecule[]; page_meta?: RawPageMeta }>(
+    const operation = 'ChemblService.searchMolecules';
+    const raw = await this.fetchList<{ molecules?: RawMolecule[]; page_meta?: RawPageMeta }>(
       url,
-      'ChemblService.searchMolecules',
+      operation,
       ctx,
       deadline,
     );
@@ -1083,12 +1129,17 @@ export class ChemblService {
    * {@link searchMolecules}, and carries the same caller-validates constraint.
    *
    * The similarity/substructure endpoints return a `{ molecules, page_meta }`
-   * list envelope. The exact endpoint (`/molecule/{smiles}`) is the by-resource
-   * fetch: on a hit it returns a single molecule object at the top level (no
-   * `molecules` key); on a miss it 404s (the framework classifies that as
-   * NotFound). Detect the single-object shape so an exact match is not silently
-   * dropped. That route ignores `offset`, so the one hit is windowed here the way
-   * {@link lookupMoleculeByIdentifier} windows its record.
+   * list envelope, an empty one when nothing matches, so a 404 from either fails
+   * as `upstream_unavailable` ({@link listRouteFailure}). The exact endpoint
+   * (`/molecule/{smiles}`) is the by-resource fetch: on a hit it returns a single
+   * molecule object at the top level (no `molecules` key). Detect the
+   * single-object shape so an exact match is not silently dropped. That route
+   * ignores `offset`, so the one hit is windowed here the way
+   * {@link lookupMoleculeByIdentifier} windows its record. It answers one empty
+   * `text/html` 404 for a structure ChEMBL does not hold, a SMILES it cannot read,
+   * and a compound it holds written other than its canonical SMILES, so the 404
+   * is a miss: an empty page marked `exactStructureMiss`, which tells it apart
+   * from a hit `maxPhaseMin` dropped.
    *
    * `opts.maxPhaseMin` rides the similarity and substructure routes as
    * `max_phase__gte`. The exact route is a by-resource fetch, so — as in
@@ -1123,19 +1174,31 @@ export class ChemblService {
     const operation = `ChemblService.structureSearch.${opts.searchType}`;
     let raw: RawStructurePage;
     let unfilteredTotal: number | undefined;
-    if (opts.searchType === 'substructure' && opts.maxPhaseMin !== undefined) {
-      [raw, unfilteredTotal] = await this.fetchFilteredSubstructure(
-        url,
-        resource,
-        operation,
-        ctx,
-        deadline,
-      );
-    } else {
-      raw = await this.fetchJson<RawStructurePage>(url, operation, ctx, deadline, {
-        // The exact lookup answers a SMILES it cannot read with 404, not 500.
-        structureQuery: opts.searchType !== 'exact',
-      });
+    try {
+      if (opts.searchType === 'substructure' && opts.maxPhaseMin !== undefined) {
+        [raw, unfilteredTotal] = await this.fetchFilteredSubstructure(
+          url,
+          resource,
+          operation,
+          ctx,
+          deadline,
+        );
+      } else {
+        raw = await this.fetchJson<RawStructurePage>(url, operation, ctx, deadline, {
+          // The exact lookup answers a SMILES it cannot read with 404, not 500.
+          structureQuery: opts.searchType !== 'exact',
+        });
+      }
+    } catch (err) {
+      // The exact route's 404 is a miss; a list route's is the route gone.
+      if (
+        opts.searchType === 'exact' &&
+        err instanceof McpError &&
+        err.code === JsonRpcErrorCode.NotFound
+      ) {
+        return { items: [], totalCount: 0, totalCountCapped: false, exactStructureMiss: true };
+      }
+      throw listRouteFailure(err, operation);
     }
 
     // Exact match returns a single molecule object (top-level molecule_chembl_id),
@@ -1277,12 +1340,32 @@ export class ChemblService {
   /**
    * Resolve ChEMBL targets by exact identifiers or by name. New name walks merge
    * preferred names and component synonyms. Explicit exact synonym filters and
-   * legacy cursors keep the original filtered list.
+   * legacy cursors keep the original filtered list. Every request goes to the
+   * `/target` list route, which answers no match with an empty page, so a 404
+   * that fails the call fails as `upstream_unavailable` ({@link listRouteFailure}).
    */
   async searchTargets(
     opts: SearchTargetsOptions,
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
+  ): Promise<TargetPage> {
+    try {
+      return await this.walkTargetList(opts, ctx, deadline);
+    } catch (err) {
+      throw listRouteFailure(err, 'ChemblService.searchTargets');
+    }
+  }
+
+  /**
+   * {@link searchTargets} with each request's failure as fetched, which a name
+   * walk's fallback reads: a fresh walk answers from the preferred list when its
+   * synonym or overlap lookup fails, a 404 included; a continuation fails the
+   * page instead, a 404 or rejection of either lookup as `upstream_unavailable`.
+   */
+  private async walkTargetList(
+    opts: SearchTargetsOptions,
+    ctx: Context,
+    deadline: CallDeadline,
   ): Promise<TargetPage> {
     const synonymKey = 'target_components__target_component_synonyms__component_synonym';
     const params: Record<string, string | number | undefined> = {
@@ -1527,7 +1610,9 @@ export class ChemblService {
    * the result is the honest full total (measurements with AND without a derivable
    * pchembl_value). One `limit: 1` request; only `page_meta` is read. The handler
    * reports this as `totalCount`, so the preview's potency filter never silently
-   * redefines what the total represents.
+   * redefines what the total represents. The `/activity` list answers no match
+   * with an empty page, so a 404 fails as `upstream_unavailable`
+   * ({@link listRouteFailure}).
    */
   async countActivities(
     opts: GetActivitiesOptions,
@@ -1539,12 +1624,8 @@ export class ChemblService {
       limit: 1,
       offset: 0,
     });
-    const raw = await this.fetchJson<{ page_meta?: RawPageMeta }>(
-      url,
-      'ChemblService.countActivities',
-      ctx,
-      deadline,
-    );
+    const operation = 'ChemblService.countActivities';
+    const raw = await this.fetchList<{ page_meta?: RawPageMeta }>(url, operation, ctx, deadline);
     return raw.page_meta?.total_count ?? 0;
   }
 
@@ -1556,7 +1637,8 @@ export class ChemblService {
    * by what `deadline` has left), so a hung lookup cannot hold an already-answered
    * zero-row call for the rest of the call's budget. Null when no case variant
    * matches, or when the request fails or its budget is spent; a caller abort
-   * rethrows.
+   * rethrows. The failure is logged by reason, a 404 as the `/activity` list
+   * route missing ({@link listRouteFailure}).
    */
   async findStandardTypeSpelling(
     opts: GetActivitiesOptions,
@@ -1572,10 +1654,11 @@ export class ChemblService {
     const budget = new CallDeadline(
       Math.min(STANDARD_TYPE_SPELLING_BUDGET_MS, deadline.remainingMs),
     );
+    const operation = 'ChemblService.findStandardTypeSpelling';
     try {
-      const raw = await this.fetchJson<{ activities?: RawActivity[] }>(
+      const raw = await this.fetchList<{ activities?: RawActivity[] }>(
         url,
-        'ChemblService.findStandardTypeSpelling',
+        operation,
         ctx,
         budget,
         { maxRetries: 0 },
@@ -1633,7 +1716,10 @@ export class ChemblService {
 
   /**
    * One page of an activity view ({@link activityPageUrl}): its raw rows and the
-   * view's `page_meta.total_count` (0 when page_meta is absent).
+   * view's `page_meta.total_count` (0 when page_meta is absent). A page past the
+   * last match is an empty 200, so a 404 fails as `upstream_unavailable`
+   * ({@link listRouteFailure}) under the caller's `operation`; every other failure
+   * passes through, its budget-stop `cause` included.
    */
   private async fetchActivityPage(
     opts: GetActivitiesOptions,
@@ -1644,7 +1730,7 @@ export class ChemblService {
     operation: string,
     request?: JsonFetchOptions,
   ): Promise<{ rows: RawActivity[]; total: number }> {
-    const raw = await this.fetchJson<{ activities?: RawActivity[]; page_meta?: RawPageMeta }>(
+    const raw = await this.fetchList<{ activities?: RawActivity[]; page_meta?: RawPageMeta }>(
       this.activityPageUrl(opts, offset, pageSize),
       operation,
       ctx,
@@ -1727,7 +1813,8 @@ export class ChemblService {
    * yielded and calls `walk.onDeadline`, unless that is the first page, which
    * throws `upstream_timeout` because nothing was fetched. Any other failure
    * throws its sanitized error (a `Retry-After` wait the budget cannot hold
-   * included), and a caller abort throws its reason, however the walk was ending.
+   * included, a 404 as `upstream_unavailable`), and a caller abort throws its
+   * reason, however the walk was ending.
    * A consumer that stops pulling early must call `return()` so in-flight pages
    * are released.
    */
@@ -1822,6 +1909,26 @@ export class ChemblService {
   // --- Drug pharmacology -------------------------------------------------
 
   /**
+   * The URL of a drug-info list read: the list's resource, filtered to every form
+   * filed under `parentChemblId` — and, for indications alone, the rows at or above
+   * `phaseMin` — then `params`. A full read and a left-out list's count read
+   * ({@link countFamilyRows}) build here alike, so a count is always of the rows
+   * the full read would return.
+   */
+  private familyListUrl(
+    section: DrugInfoSection,
+    parentChemblId: string,
+    params: Record<string, string | number>,
+    phaseMin?: number,
+  ): string {
+    return this.buildUrl(DRUG_INFO_LISTS[section].resource, {
+      parent_molecule_chembl_id: parentChemblId,
+      ...(section === 'indications' && { max_phase_for_ind__gte: phaseMin }),
+      ...params,
+    });
+  }
+
+  /**
    * Fetch the mechanism-of-action rows recorded across a family: every form filed
    * under `parentChemblId`, each row naming the form it is recorded on. One request
    * at the configured page size — see {@link getIndications} for why that is
@@ -1832,10 +1939,7 @@ export class ChemblService {
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
   ): Promise<ListPage<Mechanism>> {
-    const url = this.buildUrl('mechanism', {
-      parent_molecule_chembl_id: parentChemblId,
-      limit: this.maxPageSize,
-    });
+    const url = this.familyListUrl('mechanisms', parentChemblId, { limit: this.maxPageSize });
     const raw = await this.fetchJson<{
       mechanisms?: Array<{
         molecule_chembl_id?: string | null;
@@ -1883,11 +1987,12 @@ export class ChemblService {
     deadline = new CallDeadline(CALL_DEADLINE_MS),
     phaseMin?: number,
   ): Promise<ListPage<Indication>> {
-    const url = this.buildUrl('drug_indication', {
-      parent_molecule_chembl_id: parentChemblId,
-      max_phase_for_ind__gte: phaseMin,
-      limit: this.maxPageSize,
-    });
+    const url = this.familyListUrl(
+      'indications',
+      parentChemblId,
+      { limit: this.maxPageSize },
+      phaseMin,
+    );
     const raw = await this.fetchJson<{
       drug_indications?: Array<{
         efo_id?: string | null;
@@ -1963,8 +2068,7 @@ export class ChemblService {
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
   ): Promise<ListPage<Warning>> {
-    const url = this.buildUrl('drug_warning', {
-      parent_molecule_chembl_id: parentChemblId,
+    const url = this.familyListUrl('warnings', parentChemblId, {
       only: WARNING_FIELDS.join(','),
       limit: this.maxPageSize,
     });
@@ -1990,6 +2094,44 @@ export class ChemblService {
       rowCount: items.length,
       totalCount: raw.page_meta?.total_count ?? items.length,
     };
+  }
+
+  /**
+   * Count the rows a drug-info list would return without reading them, for a list
+   * the caller left out: one `limit=1` request with the list's own filters
+   * ({@link familyListUrl}), naming only the row ID. The page carries no items, so
+   * {@link settleList} reports a family with rows as `truncated` at their total, no
+   * row fetched, and one with none as `complete` at 0 — the facts a full read
+   * would report. A response without a usable total fails the read rather than
+   * reading as 0, so the count stays unknown, never guessed.
+   */
+  private async countFamilyRows<T>(
+    section: DrugInfoSection,
+    parentChemblId: string,
+    ctx: Context,
+    deadline: CallDeadline,
+    phaseMin?: number,
+  ): Promise<ListPage<T>> {
+    const url = this.familyListUrl(
+      section,
+      parentChemblId,
+      { only: DRUG_INFO_LISTS[section].idField, limit: 1 },
+      phaseMin,
+    );
+    const raw = await this.fetchJson<{ page_meta?: RawPageMeta }>(
+      url,
+      'ChemblService.countFamilyRows',
+      ctx,
+      deadline,
+    );
+    const totalCount = raw.page_meta?.total_count;
+    if (typeof totalCount !== 'number' || !Number.isSafeInteger(totalCount) || totalCount < 0) {
+      throw serviceUnavailable(`ChEMBL did not return a count of the family's ${section}.`, {
+        reason: 'upstream_unavailable',
+        recovery: { hint: 'Re-call chembl_get_drug_info to retry.' },
+      });
+    }
+    return { items: [], rowCount: 0, totalCount };
   }
 
   /**
@@ -2040,6 +2182,10 @@ export class ChemblService {
    * The list is truncated exactly when the upstream total exceeds the rows fetched.
    * A complete list counts its own items — after deduplication, fewer than the
    * rows; a truncated one reports the upstream row total, an upper bound on them.
+   *
+   * Every list settled here is a list route, which answers no row with an empty
+   * page, so a 404 is logged as the route missing ({@link listRouteFailure}),
+   * never with a not-found hint pointing back at the molecule.
    */
   private settleList<T>(
     settled: PromiseSettledResult<ListPage<T>>,
@@ -2053,7 +2199,7 @@ export class ChemblService {
     totalCount: number | null;
   } {
     if (settled.status === 'rejected') {
-      const error = settled.reason;
+      const error = listRouteFailure(settled.reason, operation);
       ctx.log.warning(`${operation} failed — reporting the list as failed, not empty.`, {
         reason: error instanceof McpError ? error.data : undefined,
       });
@@ -2090,6 +2236,12 @@ export class ChemblService {
    * highest phase and earliest year would read an investigational analog as its
    * parent's approved drug — the reason {@link getIndications} keeps each form's
    * own phase.
+   *
+   * A list missing from `sections` is counted rather than read
+   * ({@link countFamilyRows}), concurrently with the others and on the same
+   * deadline, so it reports through the same statuses as a list read in full. The
+   * flags come from the anchor and the family read, never the warnings list, so
+   * they are the same whatever `sections` holds.
    */
   async getDrugInfo(
     moleculeChemblId: string,
@@ -2097,7 +2249,12 @@ export class ChemblService {
     {
       deadline = new CallDeadline(CALL_DEADLINE_MS),
       indicationPhaseMin,
-    }: { deadline?: CallDeadline; indicationPhaseMin?: number | undefined } = {},
+      sections = new Set(DRUG_INFO_SECTIONS),
+    }: {
+      deadline?: CallDeadline;
+      indicationPhaseMin?: number | undefined;
+      sections?: ReadonlySet<DrugInfoSection>;
+    } = {},
   ): Promise<DrugInfo> {
     const { firstApproval, flags, molecule } = await this.getMoleculeApproval(
       moleculeChemblId,
@@ -2105,17 +2262,37 @@ export class ChemblService {
       deadline,
     );
     const parent = molecule.parent_chembl_id;
+    /** A requested list is read in full; one left out is only counted. */
+    const list = <T>(section: DrugInfoSection, read: () => Promise<ListPage<T>>) =>
+      sections.has(section)
+        ? read()
+        : this.countFamilyRows<T>(section, parent, ctx, deadline, indicationPhaseMin);
     const [mechanisms, indications, warnings, familyForms] = await Promise.allSettled([
-      this.getMechanisms(parent, ctx, deadline),
-      this.getIndications(parent, ctx, deadline, indicationPhaseMin),
-      this.getWarnings(parent, ctx, deadline),
+      list('mechanisms', () => this.getMechanisms(parent, ctx, deadline)),
+      list('indications', () => this.getIndications(parent, ctx, deadline, indicationPhaseMin)),
+      list('warnings', () => this.getWarnings(parent, ctx, deadline)),
       this.getFamilyFlags(parent, ctx, deadline),
     ]);
     ctx.signal.throwIfAborted();
 
-    const mechanismList = this.settleList(mechanisms, 'ChemblService.getMechanisms', ctx);
-    const indicationList = this.settleList(indications, 'ChemblService.getIndications', ctx);
-    const warningList = this.settleList(warnings, 'ChemblService.getWarnings', ctx);
+    /** The read a list's failure is logged under: its full read, or its count. */
+    const readOf = (section: DrugInfoSection, fullRead: string) =>
+      sections.has(section) ? fullRead : `ChemblService.countFamilyRows(${section})`;
+    const mechanismList = this.settleList(
+      mechanisms,
+      readOf('mechanisms', 'ChemblService.getMechanisms'),
+      ctx,
+    );
+    const indicationList = this.settleList(
+      indications,
+      readOf('indications', 'ChemblService.getIndications'),
+      ctx,
+    );
+    const warningList = this.settleList(
+      warnings,
+      readOf('warnings', 'ChemblService.getWarnings'),
+      ctx,
+    );
     const familyList = this.settleList(familyForms, 'ChemblService.getFamilyFlags', ctx);
     const family = foldFamilyFlags([flags, ...familyList.items], familyList.status === 'complete');
 

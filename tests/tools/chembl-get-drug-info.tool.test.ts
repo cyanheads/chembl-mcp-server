@@ -26,6 +26,7 @@ import {
   IMATINIB,
   RAPACURONIUM,
   ROFECOXIB,
+  ROSIGLITAZONE,
   TETRABENAZINE,
 } from '../_fake-drug-family-upstream.js';
 
@@ -1581,6 +1582,386 @@ describe("chembl_get_drug_info — the family's withdrawal, boxed warning, and w
     // A reader percent-encodes what a URL cannot hold, exactly as encodeURI does.
     expect(destinations).toEqual([plainUrl, encodeURI(hostileUrl)]);
   });
+});
+
+describe('chembl_get_drug_info — sections (#65)', () => {
+  /** Every request the call sent, relative to the API base, in sorted order. */
+  const requests = () =>
+    fetchMock.mock.calls
+      .map(([url]) => String(url).replace('https://www.ebi.ac.uk/chembl/api/data/', ''))
+      .sort();
+
+  /** The warnings request's `only=`: the fields the warning rows are read with. */
+  const WARNING_ONLY =
+    'only=efo_id%2Cefo_term%2Cmolecule_chembl_id%2Cwarning_class%2Cwarning_country%2Cwarning_description%2Cwarning_refs%2Cwarning_type%2Cwarning_year';
+
+  /** The five requests a call reading every list of imatinib's family sends. */
+  const fullReads = (indicationFilter = '') =>
+    [
+      'molecule/CHEMBL941.json',
+      'mechanism.json?parent_molecule_chembl_id=CHEMBL941&limit=1000',
+      `drug_indication.json?parent_molecule_chembl_id=CHEMBL941${indicationFilter}&limit=1000`,
+      `drug_warning.json?parent_molecule_chembl_id=CHEMBL941&${WARNING_ONLY}&limit=1000`,
+      'molecule.json?molecule_hierarchy__parent_chembl_id=CHEMBL941&only=black_box_warning%2Cwithdrawn_flag&limit=1000',
+    ].sort();
+
+  it('reads every list in full from the same five requests when sections is omitted', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
+    await runToolContract(chemblGetDrugInfo, { molecule_chembl_id: 'CHEMBL941' });
+    expect(requests()).toEqual(fullReads());
+    fetchMock.mockClear();
+    await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL941',
+      indication_phase_min: 4,
+    });
+    expect(requests()).toEqual(fullReads('&max_phase_for_ind__gte=4'));
+  });
+
+  /** Every text block of a result — format()'s and the notice trailer — joined. */
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+
+  it.each([
+    ['an empty list', []],
+    ['all three', ['mechanisms', 'indications', 'warnings']],
+    ['repeated names', ['warnings', 'mechanisms', 'indications', 'mechanisms', 'warnings']],
+  ] as const)(
+    'reads %s as every section, the same as omitted, on both surfaces',
+    async (_label, sections) => {
+      fetchMock.mockImplementation(drugFamilyUpstream(ROFECOXIB));
+      const omitted = await runToolContract(chemblGetDrugInfo, { molecule_chembl_id: 'CHEMBL122' });
+      const omittedRequests = requests();
+      fetchMock.mockClear();
+      const result = await runToolContract(chemblGetDrugInfo, {
+        molecule_chembl_id: 'CHEMBL122',
+        sections: [...sections],
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual(omitted.structuredContent);
+      expect(result.content).toEqual(omitted.content);
+      expect(omittedRequests).toHaveLength(5);
+      expect(requests()).toEqual(omittedRequests);
+    },
+  );
+
+  it('returns the mechanisms alone, counting the lists it leaves out, with the same header, on both surfaces', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(ROFECOXIB));
+    const all = await runToolContract(chemblGetDrugInfo, { molecule_chembl_id: 'CHEMBL122' });
+    fetchMock.mockClear();
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL122',
+      sections: ['mechanisms'],
+    });
+    expect(result.isError).toBeFalsy();
+    // The mechanism list in full; one row of one field from each list left out.
+    expect(requests()).toEqual(
+      [
+        'molecule/CHEMBL122.json',
+        'mechanism.json?parent_molecule_chembl_id=CHEMBL122&limit=1000',
+        'drug_indication.json?parent_molecule_chembl_id=CHEMBL122&only=drugind_id&limit=1',
+        'drug_warning.json?parent_molecule_chembl_id=CHEMBL122&only=warning_id&limit=1',
+        'molecule.json?molecule_hierarchy__parent_chembl_id=CHEMBL122&only=black_box_warning%2Cwithdrawn_flag&limit=1000',
+      ].sort(),
+    );
+    const structured = chemblGetDrugInfo.output.parse(result.structuredContent);
+    const header = ['molecule_chembl_id', 'parent_molecule_chembl_id', 'pref_name'] as const;
+    for (const field of [
+      ...header,
+      'max_phase',
+      'first_approval',
+      'withdrawn',
+      'black_box_warning',
+    ] as const) {
+      expect(structured[field]).toEqual((all.structuredContent as typeof structured)[field]);
+    }
+    expect(structured).toMatchObject({
+      withdrawn: true,
+      black_box_warning: true,
+      mechanisms_status: 'complete',
+      mechanisms_total_count: 1,
+      indications: [],
+      indications_status: 'truncated',
+      indications_total_count: 1,
+      indications_rows_fetched: 0,
+      indications_failure: null,
+      warnings: [],
+      warnings_status: 'truncated',
+      warnings_total_count: 2,
+      warnings_failure: null,
+    });
+    expect(structured.mechanisms).toEqual((all.structuredContent as typeof structured).mechanisms);
+    const notice =
+      "indications and warnings were left out by sections, so those arrays are empty without being read: ChEMBL records 1 indication row and 2 warning rows for this family. Add a list's name to sections to read it.";
+    expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
+
+    const text = textOf(result);
+    const lines = text.split('\n');
+    // The notice names the lists left out, their counts, and the recipe; the list lines defer to it.
+    expect(lines).toContain(`> ${notice}`);
+    expect(lines).toContain(
+      'indications_status: truncated | indications_total_count: 1 | indications_rows_fetched: 0 — none read of the 1 row ChEMBL records; the notice says why',
+    );
+    expect(lines).toContain(
+      'warnings_status: truncated | warnings_total_count: 2 — none read of the 2 rows ChEMBL records; the notice says why',
+    );
+    expect(lines).toContain(
+      'Max phase: 4 | First approval: 1999 | Withdrawn: true | Black box warning: true',
+    );
+    // A list left out is never described by the page cap, a failure, or the molecule.
+    for (const wording of ['page cap', 'Upstream fetch', 'not retrieved', 'research compound']) {
+      expect(text).not.toContain(wording);
+    }
+  });
+
+  it('reports a left-out list ChEMBL records nothing for as complete at 0, on both surfaces', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(GEFITINIB));
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL939',
+      sections: ['mechanisms'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      mechanisms_status: 'complete',
+      mechanisms_total_count: 1,
+      indications: [],
+      indications_status: 'complete',
+      indications_total_count: 0,
+      indications_rows_fetched: 0,
+      warnings: [],
+      warnings_status: 'complete',
+      warnings_total_count: 0,
+      notice:
+        "indications and warnings were left out by sections, so those arrays are empty without being read: ChEMBL records 0 indication rows and 0 warning rows for this family. Add a list's name to sections to read it.",
+    });
+    const lines = textOf(result).split('\n');
+    expect(
+      lines.slice(lines.indexOf('### Indications'), lines.indexOf('### Indications') + 3),
+    ).toEqual([
+      '### Indications',
+      'indications_status: complete | indications_total_count: 0 | indications_rows_fetched: 0',
+      '— none recorded',
+    ]);
+  });
+
+  /**
+   * The research-compound clause keeps its status test: two lists left out and
+   * counted at 0 are complete and empty, a fact about the molecule, so it fires;
+   * left out with rows recorded, they are truncated and it does not.
+   */
+  it("reads the research-compound clause by the left-out lists' counted status", async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(ROSIGLITAZONE));
+    const empty = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL121',
+      sections: ['warnings'],
+    });
+    expect(empty.structuredContent).toMatchObject({
+      mechanisms_status: 'complete',
+      indications_status: 'complete',
+      warnings_status: 'complete',
+      warnings_total_count: 3,
+      notice:
+        "mechanisms and indications were left out by sections, so those arrays are empty without being read: ChEMBL records 0 mechanism rows and 0 indication rows for this family. Add a list's name to sections to read it. No mechanisms or indications recorded for CHEMBL121 (max_phase 4). It may be a research compound rather than an approved drug — use chembl_get_bioactivities to see what it hits.",
+    });
+
+    fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
+    const recorded = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL941',
+      sections: ['warnings'],
+    });
+    expect(recorded.structuredContent).toMatchObject({
+      mechanisms_status: 'truncated',
+      mechanisms_total_count: 2,
+      indications_status: 'truncated',
+      indications_total_count: 5,
+      notice:
+        "mechanisms and indications were left out by sections, so those arrays are empty without being read: ChEMBL records 2 mechanism rows and 5 indication rows for this family. Add a list's name to sections to read it.",
+    });
+  });
+
+  it('applies indication_phase_min to the count of left-out indications and keeps its echo, on both surfaces', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL941',
+      sections: ['mechanisms', 'warnings'],
+      indication_phase_min: 4,
+    });
+    expect(requests()).toContain(
+      'drug_indication.json?parent_molecule_chembl_id=CHEMBL941&max_phase_for_ind__gte=4&only=drugind_id&limit=1',
+    );
+    // Two of imatinib's five indication rows reach phase 4.
+    const notice =
+      'indications was left out by sections, so that array is empty without being read: ChEMBL records 2 indication rows at phase 4 or higher for this family. Add "indications" to sections to read it.';
+    expect(result.structuredContent).toMatchObject({
+      indication_phase_min: 4,
+      indications: [],
+      indications_status: 'truncated',
+      indications_total_count: 2,
+      indications_rows_fetched: 0,
+      notice,
+    });
+    const lines = textOf(result).split('\n');
+    expect(lines).toContain('indication_phase_min: 4');
+    expect(lines).toContain(`> ${notice}`);
+    expect(lines).toContain(
+      'indications_status: truncated | indications_total_count: 2 | indications_rows_fetched: 0 — none read of the 2 rows ChEMBL records; the notice says why',
+    );
+
+    // No row reaches the floor: the count is 0, the list complete, and the floor's own clause
+    // holds. Omitting the floor alone would still only count the list, so its recipe names both steps.
+    fetchMock.mockImplementation(
+      drugFamilyUpstream({ ...IMATINIB, indications: IMATINIB.indications.slice(0, 1) }),
+    );
+    const none = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL941',
+      sections: ['mechanisms'],
+      indication_phase_min: 4,
+    });
+    const noneNotice =
+      'indications and warnings were left out by sections, so those arrays are empty without being read: ChEMBL records 0 indication rows at phase 4 or higher and 0 warning rows for this family. Add a list\'s name to sections to read it. No indications reached phase 4 or higher for CHEMBL941. Omit indication_phase_min and add "indications" to sections to see all recorded indications.';
+    expect(none.structuredContent).toMatchObject({
+      indication_phase_min: 4,
+      indications_status: 'complete',
+      indications_total_count: 0,
+      notice: noneNotice,
+    });
+    expect(textOf(none).split('\n')).toContain(`> ${noneNotice}`);
+  });
+
+  /** The floor's own clause when the indications were read: its recipe needs no sections step. */
+  const READ_FLOOR_CLAUSE =
+    'No indications reached phase 4 or higher for CHEMBL941. Omit indication_phase_min to see all recorded indications.';
+
+  it.each([
+    ['omitted', undefined, READ_FLOOR_CLAUSE],
+    [
+      'naming the indications',
+      ['indications'] as const,
+      `mechanisms and warnings were left out by sections, so those arrays are empty without being read: ChEMBL records 2 mechanism rows and 0 warning rows for this family. Add a list's name to sections to read it. ${READ_FLOOR_CLAUSE}`,
+    ],
+  ])(
+    'keeps the floor clause as it was when sections is %s and the indications were read, on both surfaces',
+    async (_label, sections, notice) => {
+      fetchMock.mockImplementation(
+        drugFamilyUpstream({ ...IMATINIB, indications: IMATINIB.indications.slice(0, 1) }),
+      );
+      const result = await runToolContract(chemblGetDrugInfo, {
+        molecule_chembl_id: 'CHEMBL941',
+        indication_phase_min: 4,
+        ...(sections && { sections: [...sections] }),
+      });
+      expect(result.structuredContent).toMatchObject({
+        indications: [],
+        indications_status: 'complete',
+        indications_total_count: 0,
+        indications_rows_fetched: 0,
+        notice,
+      });
+      expect(textOf(result).split('\n')).toContain(`> ${notice}`);
+    },
+  );
+
+  it('reports a left-out list whose count failed as failed, its count unknown, on both surfaces', async () => {
+    const family = drugFamilyUpstream(ROFECOXIB);
+    fetchMock.mockImplementation((input: string) =>
+      new URL(input).pathname.endsWith('/drug_warning.json')
+        ? Promise.resolve(jsonResponse({ error_message: 'boom' }, REJECTED_STATUS))
+        : family(input),
+    );
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL122',
+      sections: ['mechanisms'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      indications_status: 'truncated',
+      indications_total_count: 1,
+      warnings: [],
+      warnings_status: 'failed',
+      warnings_total_count: null,
+      warnings_failure: 'upstream_error',
+      // The flags never come from the warnings list.
+      withdrawn: true,
+      black_box_warning: true,
+      notice:
+        "Upstream fetch failed for warnings — that array is empty because ChEMBL returned an error or could not be reached, not because CHEMBL122 has none recorded. Re-call chembl_get_drug_info to retry. indications and warnings were left out by sections, so those arrays are empty without being read: ChEMBL records 1 indication row and an unknown number of warning rows for this family. Add a list's name to sections to read it.",
+    });
+    expect(textOf(result).split('\n')).toEqual(
+      expect.arrayContaining([
+        'warnings_status: failed | warnings_total_count: — | warnings_failure: upstream_error',
+        '— not retrieved: ChEMBL returned an error or could not be reached, so this list is unknown, not empty. Re-call to retry.',
+      ]),
+    );
+  });
+
+  it('keeps page-cap wording to the list the page cap bounded, beside the lists left out', async () => {
+    initChemblService({ ...getServerConfig(), maxPageSize: 3 });
+    onTestFinished(() => initChemblService(getServerConfig()));
+    fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL941',
+      sections: ['indications'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      mechanisms_status: 'truncated',
+      mechanisms_total_count: 2,
+      indications_status: 'truncated',
+      indications_total_count: 5,
+      indications_rows_fetched: 3,
+      warnings_status: 'complete',
+      warnings_total_count: 0,
+      notice:
+        "Only 2 indications were returned — the single-request page cap fetched 3 of the 5 indication rows ChEMBL records for this family, so up to 2 more indications are not reachable through this tool, and each shown indication's max_phase_for_ind and forms are lower bounds: the rows not fetched can raise a phase or add a form. mechanisms and warnings were left out by sections, so those arrays are empty without being read: ChEMBL records 2 mechanism rows and 0 warning rows for this family. Add a list's name to sections to read it.",
+    });
+    const lines = textOf(result).split('\n');
+    expect(lines).toContain(
+      'mechanisms_status: truncated | mechanisms_total_count: 2 — none read of the 2 rows ChEMBL records; the notice says why',
+    );
+    expect(lines).toContain(
+      'indications_status: truncated | indications_total_count: 5 | indications_rows_fetched: 3 — showing 2; the page cap fetched 3 of the 5 rows, so up to 2 more were not returned, and the phases and forms shown are lower bounds',
+    );
+  });
+
+  /**
+   * format() cannot see sections, so a truncated list with no row read names no
+   * cause: a full read whose total outran an empty page is one too, and only the
+   * notice knows which. The classification on structuredContent stays as it was.
+   */
+  it.each([
+    [5, '5 rows'],
+    [0.5, '0.5 rows'],
+  ])(
+    'renders a full read that returns no row under a total of %s without blaming sections, on both surfaces',
+    async (total, rows) => {
+      routeFetch([
+        { match: '/molecule/', body: APPROVAL },
+        { match: '/mechanism.json', body: { mechanisms: [], page_meta: { total_count: total } } },
+        {
+          match: '/drug_indication.json',
+          body: { drug_indications: [], page_meta: { total_count: total } },
+        },
+      ]);
+      const result = await runToolContract(chemblGetDrugInfo, { molecule_chembl_id: 'CHEMBL25' });
+      expect(requests()).toContain('mechanism.json?parent_molecule_chembl_id=CHEMBL25&limit=1000');
+      expect(result.structuredContent).toMatchObject({
+        mechanisms: [],
+        mechanisms_status: 'truncated',
+        mechanisms_total_count: total,
+        indications: [],
+        indications_status: 'truncated',
+        indications_total_count: total,
+        indications_rows_fetched: 0,
+        notice: expect.any(String),
+      });
+      const text = textOf(result);
+      const lines = text.split('\n');
+      expect(lines).toContain(`> ${(result.structuredContent as { notice: string }).notice}`);
+      expect(lines).toContain(
+        `mechanisms_status: truncated | mechanisms_total_count: ${total} — none read of the ${rows} ChEMBL records; the notice says why`,
+      );
+      expect(lines).toContain(
+        `indications_status: truncated | indications_total_count: ${total} | indications_rows_fetched: 0 — none read of the ${rows} ChEMBL records; the notice says why`,
+      );
+      expect(text).not.toContain('sections');
+    },
+  );
 });
 
 describe('chembl_get_drug_info — output field descriptions', () => {

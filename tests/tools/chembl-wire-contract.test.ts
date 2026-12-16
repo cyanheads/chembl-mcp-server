@@ -27,6 +27,7 @@
  * @module tests/tools/chembl-wire-contract
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,6 +43,7 @@ import { chemblSearchDrugs } from '@/mcp-server/tools/definitions/chembl-search-
 import { chemblSearchMolecules } from '@/mcp-server/tools/definitions/chembl-search-molecules.tool.js';
 import { chemblSearchTargets } from '@/mcp-server/tools/definitions/chembl-search-targets.tool.js';
 import { initChemblService } from '@/services/chembl/chembl-service.js';
+import { drugFamilyUpstream, IMATINIB } from '../_fake-drug-family-upstream.js';
 
 /** A `canvas_id` of the shape `CanvasIdSchema` advertises (`^[A-Za-z0-9_-]{10}$`). */
 const MINTED_CANVAS_ID = 'Ab3_xY-9Qz';
@@ -51,7 +53,7 @@ const TOOLS = [
   { def: chemblSearchMolecules, valid: { query: 'aspirin' } },
   { def: chemblGetBioactivities, valid: { molecule_chembl_id: 'CHEMBL25' } },
   { def: chemblSearchTargets, valid: { accession: 'P00533' } },
-  { def: chemblGetDrugInfo, valid: { molecule_chembl_id: 'CHEMBL941' } },
+  { def: chemblGetDrugInfo, valid: { molecule_chembl_id: 'CHEMBL941', sections: ['mechanisms'] } },
   { def: chemblSearchDrugs, valid: { target_chembl_id: 'CHEMBL1862' } },
   { def: chemblGetAssay, valid: { assay_chembl_ids: ['CHEMBL674637'] } },
   { def: chemblGetDocuments, valid: { document_chembl_ids: ['CHEMBL3351701'] } },
@@ -608,6 +610,19 @@ const ADVERTISED_FORMS = [
     ],
   },
   {
+    def: chemblSearchDrugs,
+    field: 'target_chembl_ids',
+    // An empty list reads as omitted, so the schema admits it.
+    admitted: [
+      [],
+      ['chembl1962'],
+      ['  CHEMBL1962  ', 'CHEMBL2093872', 'chembl2093872'],
+      Array(1000).fill('CHEMBL1'),
+    ],
+    // A lone string is the framework's repair to make, not a form the schema advertises.
+    refused: [['imatinib'], ['P14867'], [''], ['   '], 'CHEMBL1962', Array(1001).fill('CHEMBL1')],
+  },
+  {
     def: chemblSearchTargets,
     field: 'accession',
     admitted: ['p00533', ' P00533 ', ''],
@@ -687,5 +702,176 @@ describe('advertised input schemas admit every raw form the handlers normalize (
       'Error: Input validation error: Invalid arguments for tool chembl_get_bioactivities: target_chembl_id: Must be a ChEMBL target ID like CHEMBL203 — find one with chembl_search_targets.',
     );
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+/** The JSON Schema keywords {@link schemaShape} reads; any other fails the check rather than being skipped. */
+interface SchemaNode {
+  $schema?: string;
+  additionalProperties?: boolean;
+  anyOf?: SchemaNode[];
+  description?: string;
+  enum?: readonly unknown[];
+  items?: SchemaNode;
+  properties?: Record<string, SchemaNode>;
+  required?: string[];
+  type?: string | string[];
+}
+
+const SHAPE_KEYWORDS = new Set([
+  '$schema',
+  'additionalProperties',
+  'anyOf',
+  'description',
+  'enum',
+  'items',
+  'properties',
+  'required',
+  'type',
+]);
+
+/** One node's types, enum members, and closed-object flag, e.g. `string(timeout,upstream_error) | null`. */
+function shapeLabel(node: SchemaNode): string {
+  const unmodeled = Object.keys(node).filter((keyword) => !SHAPE_KEYWORDS.has(keyword));
+  if (unmodeled.length > 0) throw new Error(`schemaShape does not model ${unmodeled.join(', ')}`);
+  if (node.anyOf) return node.anyOf.map(shapeLabel).join(' | ');
+  const members = node.enum ? `(${node.enum.join(',')})` : '';
+  return `${[node.type].flat().join('|')}${members}${node.additionalProperties === false ? ' closed' : ''}`;
+}
+
+/**
+ * A JSON Schema as one line per node — its path (`?` where its object does not
+ * require it), types, and enum members — with every description left out, so a
+ * change to anything a client validates against shows here and wording does not.
+ */
+function schemaShape(node: SchemaNode, path = '$'): string[] {
+  const lines = [`${path}: ${shapeLabel(node)}`];
+  for (const [key, child] of Object.entries(node.properties ?? {})) {
+    lines.push(...schemaShape(child, `${path}.${key}${node.required?.includes(key) ? '' : '?'}`));
+  }
+  if (node.items) lines.push(...schemaShape(node.items, `${path}[]`));
+  return lines;
+}
+
+describe('chembl_get_drug_info sections (#65)', () => {
+  it('rejects an unknown section with -32602 before any request, naming the input', async () => {
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL941',
+      // @ts-expect-error Deliberately invalid wire input must fail argument validation.
+      sections: ['mechanisms', 'targets'],
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    });
+    // The unknown name is refused, not the input: `sections` is a declared key.
+    expect(contentText(result).split('\n')).toContain(
+      'Error: Input validation error: Invalid arguments for tool chembl_get_drug_info: sections.1: Invalid option: expected one of "mechanisms"\\|"indications"\\|"warnings"',
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reads a lone section name as a list of it', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL941',
+      // @ts-expect-error Model-written wire arguments precede representation repair.
+      sections: 'mechanisms',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      mechanisms_status: 'complete',
+      indications_status: 'truncated',
+      indications_rows_fetched: 0,
+    });
+  });
+
+  it('advertises sections as a list of the three names, empty and repeated names admitted', () => {
+    const schema = advertisedInput(chemblGetDrugInfo);
+    const call = (sections: ArgumentValue) => ({ molecule_chembl_id: 'CHEMBL941', sections });
+    for (const sections of [[], ['mechanisms'], ['warnings', 'indications', 'warnings']]) {
+      expect(admits(schema, call(sections)), JSON.stringify(sections)).toBe(true);
+    }
+    // A lone string is the framework's repair to make, not a form the schema advertises.
+    for (const sections of [['targets'], ['Mechanisms'], [''], 'mechanisms']) {
+      expect(admits(schema, call(sections)), JSON.stringify(sections)).toBe(false);
+    }
+    expect(admits(schema, { molecule_chembl_id: 'CHEMBL941' })).toBe(true);
+  });
+});
+
+describe('chembl_get_drug_info output schema (#65)', () => {
+  /**
+   * The success shape `tools/list` widens and advertises: the declared output with
+   * its enrichment. Pinned to 0.7.0's, so selecting sections changes descriptions
+   * only — a left-out list reports through the existing statuses, never a new
+   * member, an optional list field, or a retyped count.
+   */
+  it("keeps 0.7.0's types, required fields, and enums", () => {
+    const success = chemblGetDrugInfo.output.extend(chemblGetDrugInfo.enrichment ?? {});
+    expect(schemaShape(z.toJSONSchema(success) as SchemaNode)).toEqual([
+      '$: object closed',
+      '$.molecule_chembl_id: string',
+      '$.parent_molecule_chembl_id: string',
+      '$.pref_name: string|null',
+      '$.max_phase: number|null',
+      '$.first_approval: number|null',
+      '$.withdrawn: boolean|null',
+      '$.black_box_warning: boolean|null',
+      '$.mechanisms: array',
+      '$.mechanisms[]: object closed',
+      '$.mechanisms[].target_chembl_id: string|null',
+      '$.mechanisms[].mechanism_of_action: string|null',
+      '$.mechanisms[].action_type: string|null',
+      '$.mechanisms[].molecule_chembl_id: string|null',
+      '$.mechanisms[].refs: array',
+      '$.mechanisms[].refs[]: object closed',
+      '$.mechanisms[].refs[].ref_type: string|null',
+      '$.mechanisms[].refs[].ref_id: string|null',
+      '$.mechanisms[].refs[].ref_url: string|null',
+      '$.mechanisms_total_count: number|null',
+      '$.mechanisms_status: string(complete,truncated,failed)',
+      '$.mechanisms_failure: string(timeout,upstream_error) | null',
+      '$.indications: array',
+      '$.indications[]: object closed',
+      '$.indications[].mesh_id: string|null',
+      '$.indications[].mesh_heading: string|null',
+      '$.indications[].efo_id: string|null',
+      '$.indications[].efo_term: string|null',
+      '$.indications[].max_phase_for_ind: number|null',
+      '$.indications[].forms: array',
+      '$.indications[].forms[]: object closed',
+      '$.indications[].forms[].molecule_chembl_id: string',
+      '$.indications[].forms[].max_phase_for_ind: number|null',
+      '$.indications[].refs: array',
+      '$.indications[].refs[]: object closed',
+      '$.indications[].refs[].ref_type: string|null',
+      '$.indications[].refs[].ref_id: string|null',
+      '$.indications[].refs[].ref_url: string|null',
+      '$.indication_phase_min?: number',
+      '$.indications_total_count: number|null',
+      '$.indications_rows_fetched: number|null',
+      '$.indications_status: string(complete,truncated,failed)',
+      '$.indications_failure: string(timeout,upstream_error) | null',
+      '$.warnings: array',
+      '$.warnings[]: object closed',
+      '$.warnings[].warning_type: string|null',
+      '$.warnings[].warning_class: string|null',
+      '$.warnings[].warning_country: string|null',
+      '$.warnings[].warning_year: number|null',
+      '$.warnings[].warning_description: string|null',
+      '$.warnings[].efo_id: string|null',
+      '$.warnings[].efo_term: string|null',
+      '$.warnings[].molecule_chembl_id: string|null',
+      '$.warnings[].refs: array',
+      '$.warnings[].refs[]: object closed',
+      '$.warnings[].refs[].ref_type: string|null',
+      '$.warnings[].refs[].ref_id: string|null',
+      '$.warnings[].refs[].ref_url: string|null',
+      '$.warnings_total_count: number|null',
+      '$.warnings_status: string(complete,truncated,failed)',
+      '$.warnings_failure: string(timeout,upstream_error) | null',
+      '$.notice?: string',
+    ]);
   });
 });

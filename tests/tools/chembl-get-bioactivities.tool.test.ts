@@ -1129,7 +1129,16 @@ function interruptPageAt(offset: number, interrupt: () => Response | undefined):
   });
 }
 
-/** A ChEMBL page that answers 404 — a non-retried upstream failure. */
+/**
+ * A ChEMBL page that answers 400 — an upstream failure withRetry does not retry,
+ * which reaches the caller unchanged as invalid_query.
+ */
+const upstream400 = () => jsonResponse({ error_message: 'Bad request.' }, 400);
+
+/** The error the handler throws for {@link upstream400}. */
+const REJECTED = { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_query' } };
+
+/** A ChEMBL activity request that answers 404: the route missing, not a miss. */
 const upstream404 = () => jsonResponse({ error_message: 'Not found.' }, 404);
 
 /** Stage a table of each view on a fresh canvas — what a caller's earlier calls left there. */
@@ -1159,7 +1168,7 @@ describe('chembl_get_bioactivities — supplied canvas_id across failures (#28)'
     const fake = new FakeDataCanvas();
     setCanvas(fake.cast());
     const { canvasId, ranked, unranked } = await canvasWithBothViews(fake);
-    interruptPageAt(0, upstream404);
+    interruptPageAt(0, upstream400);
     await expect(
       Promise.resolve(
         chemblGetBioactivities.handler(
@@ -1170,7 +1179,7 @@ describe('chembl_get_bioactivities — supplied canvas_id across failures (#28)'
           ctx(),
         ),
       ),
-    ).rejects.toMatchObject({ code: JsonRpcErrorCode.NotFound, data: { reason: 'not_found' } });
+    ).rejects.toMatchObject(REJECTED);
     expect(tablesOn(fake, canvasId)).toEqual({
       bioactivities: ranked,
       bioactivities_null_potency: unranked,
@@ -1212,7 +1221,7 @@ describe('chembl_get_bioactivities — supplied canvas_id across failures (#28)'
     setCanvas(fake.cast());
     const { canvasId, ranked, unranked } = await canvasWithBothViews(fake);
     const drop = vi.spyOn(fake, 'drop');
-    interruptPageAt(100, upstream404);
+    interruptPageAt(100, upstream400);
     await expect(
       Promise.resolve(
         chemblGetBioactivities.handler(
@@ -1223,7 +1232,7 @@ describe('chembl_get_bioactivities — supplied canvas_id across failures (#28)'
           ctx(),
         ),
       ),
-    ).rejects.toMatchObject({ code: JsonRpcErrorCode.NotFound });
+    ).rejects.toMatchObject(REJECTED);
     // The canvas a caller handed in is never released, whatever the call did.
     expect(drop).not.toHaveBeenCalled();
     expect(fake.canvases.has(canvasId)).toBe(true);
@@ -1690,11 +1699,10 @@ describe('chembl_get_bioactivities — a canvas is minted only when the view spi
   it('mints nothing when upstream fails before the view spills', async () => {
     const fake = new FakeDataCanvas({ maxCanvasesPerTenant: 1 });
     setCanvas(fake.cast());
-    interruptPageAt(0, upstream404);
-    await expect(Promise.resolve(run({ target_chembl_id: 'CHEMBL203' }))).rejects.toMatchObject({
-      code: JsonRpcErrorCode.NotFound,
-      data: { reason: 'not_found' },
-    });
+    interruptPageAt(0, upstream400);
+    await expect(Promise.resolve(run({ target_chembl_id: 'CHEMBL203' }))).rejects.toMatchObject(
+      REJECTED,
+    );
     expect(fake.countForTenant(tenant)).toBe(0);
     initChemblService(getServerConfig());
     await spillSucceeds(fake);
@@ -1704,11 +1712,10 @@ describe('chembl_get_bioactivities — a canvas is minted only when the view spi
     const fake = new FakeDataCanvas({ maxCanvasesPerTenant: 1 });
     const drop = vi.spyOn(fake, 'drop');
     setCanvas(fake.cast());
-    interruptPageAt(100, upstream404);
-    await expect(Promise.resolve(run({ target_chembl_id: 'CHEMBL203' }))).rejects.toMatchObject({
-      code: JsonRpcErrorCode.NotFound,
-      data: { reason: 'not_found' },
-    });
+    interruptPageAt(100, upstream400);
+    await expect(Promise.resolve(run({ target_chembl_id: 'CHEMBL203' }))).rejects.toMatchObject(
+      REJECTED,
+    );
     // The canvas was minted for the spill, then released once it held no table.
     expect(drop).toHaveBeenCalledTimes(1);
     expect(fake.countForTenant(tenant)).toBe(0);
@@ -1775,11 +1782,10 @@ describe('chembl_get_bioactivities — a canvas is minted only when the view spi
     const fake = new FakeDataCanvas();
     const drop = vi.spyOn(fake, 'drop').mockRejectedValue(new Error('release failed'));
     setCanvas(fake.cast());
-    interruptPageAt(100, upstream404);
-    await expect(Promise.resolve(run({ target_chembl_id: 'CHEMBL203' }))).rejects.toMatchObject({
-      code: JsonRpcErrorCode.NotFound,
-      data: { reason: 'not_found' },
-    });
+    interruptPageAt(100, upstream400);
+    await expect(Promise.resolve(run({ target_chembl_id: 'CHEMBL203' }))).rejects.toMatchObject(
+      REJECTED,
+    );
     // The release was attempted; its own failure did not replace the upstream error.
     expect(drop).toHaveBeenCalledTimes(1);
   });
@@ -1794,6 +1800,48 @@ describe('chembl_get_bioactivities — a canvas is minted only when the view spi
     expect(result.activities).toHaveLength(3);
     expect(fake.countForTenant(tenant)).toBe(1);
   });
+});
+
+describe('chembl_get_bioactivities — a 404 on the activity route (#64)', () => {
+  /**
+   * The activity route answers no match with an empty 200 page, so a 404 there is
+   * the route missing: an outage to retry, on both surfaces, never a not_found
+   * sending the caller back to IDs that were never wrong. Each request of the call
+   * names itself in the hint.
+   */
+  it.each([
+    [
+      'the honest count',
+      'countActivities',
+      false,
+      () => fetchMock.mockImplementation(() => Promise.resolve(upstream404())),
+    ],
+    ['the inline page', 'streamActivities', false, () => interruptPageAt(0, upstream404)],
+    ['the first spill page', 'spillActivities', true, () => interruptPageAt(0, upstream404)],
+    ['a later spill page', 'spillActivities', true, () => interruptPageAt(100, upstream404)],
+  ] as const)(
+    'fails a 404 on %s as upstream_unavailable',
+    async (_label, method, canvasOn, stub) => {
+      setCanvas(canvasOn ? new FakeDataCanvas().cast() : undefined);
+      stub();
+      const result = await runToolContract(
+        chemblGetBioactivities,
+        { target_chembl_id: 'CHEMBL203' },
+        { context: { tenantId: 'default' } },
+      );
+      const hint = `Retry shortly. If it persists, ChEMBL may be down (ChemblService.${method}).`;
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'upstream_unavailable', recovery: { hint } },
+        },
+      });
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(text).toContain(hint);
+      expect(text).not.toContain('Verify the ChEMBL ID');
+    },
+  );
 });
 
 describe('chembl_get_bioactivities — canvas_capacity_exhausted (#28)', () => {

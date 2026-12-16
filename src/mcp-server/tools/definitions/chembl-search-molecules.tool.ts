@@ -9,7 +9,9 @@
  * set off its default). Flags a total equal to ChEMBL's name or
  * substructure search ceiling — or a filtered substructure total ChEMBL took from
  * only its first 30000 hits — as totalCountCapped, and fails an unparseable
- * similarity or substructure SMILES as invalid_structure.
+ * similarity or substructure SMILES as invalid_structure. An exact structure
+ * search with no match returns an empty page whose notice says only what the
+ * route's 404 shows: no compound in ChEMBL has that canonical SMILES.
  * @module mcp-server/tools/definitions/chembl-search-molecules
  */
 
@@ -127,7 +129,7 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       .enum(['name', 'exact', 'similarity', 'substructure'])
       .default('name')
       .describe(
-        'name = text lookup (query); exact = exact structure match; similarity = Tanimoto ≥ threshold; substructure = contains the structure. All structure modes need `structure`.',
+        "name = text lookup (query); exact = matches ChEMBL's canonical SMILES, so a compound written another way misses; similarity = Tanimoto ≥ threshold; substructure = contains the structure. All structure modes need `structure`.",
       ),
     similarity_threshold: z
       .number()
@@ -194,14 +196,6 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       ),
   },
   errors: [
-    {
-      reason: 'not_found',
-      code: JsonRpcErrorCode.NotFound,
-      when: 'ChEMBL has no record for the requested identifier or structure.',
-      recovery:
-        'Verify the ChEMBL ID / SMILES, or discover it via chembl_search_molecules or chembl_search_targets.',
-      thrownBy: 'service',
-    },
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
@@ -356,6 +350,17 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
           tail = `That cursor starts at or past ChEMBL's search ceiling, so the walk ends here short of the last match. ${ceiling}`;
         } else if (offset > 0 && page.totalCount > 0) {
           tail = `That cursor starts past the end of the ${page.totalCount} compounds matching ${what} — the walk is complete.`;
+        } else if (page.exactStructureMiss) {
+          /**
+           * The exact route's 404 covers three causes it cannot tell apart, so the
+           * notice states only what it shows. max_phase_min applies to a hit alone:
+           * advising a retry without it would send the caller after nothing.
+           */
+          const unfiltered =
+            maxPhaseMin === undefined
+              ? ''
+              : `, so max_phase_min=${maxPhaseMin} had nothing to filter`;
+          tail = `No compound in ChEMBL has the canonical SMILES "${structure}"${unfiltered}. An exact search matches ChEMBL's canonical SMILES, so a compound ChEMBL holds misses when written another way, and so does a SMILES ChEMBL cannot read. Run search_type "similarity" with similarity_threshold 100 to tell these apart: it finds the compound however it is written, beside any other compound sharing its fingerprint (compare each hit's canonical_smiles), and fails a SMILES ChEMBL cannot read as invalid_structure.`;
         } else {
           const noMatch =
             maxPhaseMin === undefined

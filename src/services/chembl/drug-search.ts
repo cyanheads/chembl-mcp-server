@@ -16,6 +16,16 @@ export interface DrugSearchOptions {
   limit: number;
   maxPhaseMin?: number | undefined;
   targetChemblId?: string | undefined;
+  /** Searched with `targetChemblId` as one set: `targetChemblId` first, then these in order, repeats dropped. */
+  targetChemblIds?: readonly string[] | undefined;
+}
+
+/** Per-call bounds the caller's ChEMBL client sets. */
+export interface DrugSearchLimits {
+  /** The largest page ChEMBL is asked for. */
+  maxPageSize: number;
+  /** The most distinct targets one call searches; the rest come back deferred. */
+  targetCap: number;
 }
 
 const id = z.int().nonnegative();
@@ -84,6 +94,8 @@ export interface DrugSearchRow {
 
 /** A page of source matches. A cursor can follow an empty page while a join is in progress. */
 export interface DrugSearchResult {
+  /** Distinct targets past {@link DrugSearchLimits.targetCap}, in the order given; absent when none were. */
+  deferredTargetIds?: string[];
   items: DrugSearchRow[];
   nextCursor: string | null;
   totalCount: number | null;
@@ -100,7 +112,22 @@ const positionSchema = z.object({
 const MECHANISM_WINDOW = 25;
 const ENRICHMENT_BATCH_SIZE = 100;
 const MESH_ID = /^[CD]\d{6,}$/i;
-const ONTOLOGY_ID = /^[A-Z][A-Z\d_-]*:\d+$/i;
+
+/** An ontology ID in the `PREFIX:digits` form ChEMBL records in `efo_id`: what routes a disease query to an exact lookup. */
+export const ONTOLOGY_ID = /^[A-Z][A-Z\d_-]*:\d+$/i;
+
+/** The `PREFIX_digits` form Open Targets and OLS IRIs give an ontology ID. ChEMBL stores none in that form. */
+const UNDERSCORE_ONTOLOGY_ID = /^([A-Za-z][A-Za-z\d-]*)_(\d+)$/;
+
+/**
+ * A disease query in the form ChEMBL records it: an underscore-form ontology ID
+ * (`MONDO_0004979`) becomes `PREFIX:digits`, anything else is returned unchanged.
+ * No MeSH heading or ontology term holds an underscore, so no title search loses
+ * a match to the rewrite.
+ */
+export function canonicalDiseaseQuery(query: string): string {
+  return query.replace(UNDERSCORE_ONTOLOGY_ID, '$1:$2');
+}
 
 function unavailablePage() {
   return serviceUnavailable('ChEMBL returned an unusable drug search page.', {
@@ -114,11 +141,43 @@ function readResult<T>(schema: z.ZodType<T>, body: unknown): T {
   return parsed.data;
 }
 
-/** ChEMBL combines fields with AND, so a title query uses the union of two streams. */
-function diseaseFilters(query: string): Params[] {
+/**
+ * ChEMBL combines fields with AND, so a title query uses the union of two streams.
+ * An ID query routes on its {@link canonicalDiseaseQuery} form, as the tool's
+ * empty-page hint reads it.
+ */
+function diseaseFilters(raw: string): Params[] {
+  const query = canonicalDiseaseQuery(raw);
   if (MESH_ID.test(query)) return [{ mesh_id__iexact: query }];
   if (ONTOLOGY_ID.test(query)) return [{ efo_id__iexact: query }];
   return [{ mesh_heading__icontains: query }, { efo_term__icontains: query }];
+}
+
+/**
+ * The mechanism filter for the searched targets: one ID as `target_chembl_id`,
+ * the request a single-target search has always sent, and several as one
+ * `target_chembl_id__in` list. Every mechanism names one target, so the rows,
+ * and the pairs built on them, partition by target.
+ */
+function targetFilter(targets: readonly string[], maxPhaseMin: number | undefined): Params {
+  return targets.length > 1
+    ? { target_chembl_id__in: targets.join(','), max_phase__gte: maxPhaseMin }
+    : { target_chembl_id: targets[0], max_phase__gte: maxPhaseMin };
+}
+
+/**
+ * The target element of a cursor's query key: the lone ID, as a single-target
+ * cursor has always carried it, or a SHA-256 digest of the sorted set, so a
+ * reordered set continues the walk and the cursor stays one size at any count.
+ */
+async function targetKey(targets: readonly string[]): Promise<string | null> {
+  if (targets.length < 2) return targets[0] ?? null;
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(targets.toSorted().join(',')),
+  );
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0'));
+  return `sha256:${hex.join('')}`;
 }
 
 async function readIndicationPage(read: Read, filter: Params) {
@@ -267,16 +326,23 @@ async function joinedPage(
   return { matches, next, totalCount: null };
 }
 
+/** What one page searches: the filters, with the targets reduced to the searched set. */
+interface Search {
+  indication?: string | undefined;
+  maxPhaseMin?: number | undefined;
+  targets: readonly string[];
+}
+
 async function sourcePage(
   read: Read,
-  options: DrugSearchOptions,
+  search: Search,
   offset: number,
   position: Position,
   pageSize: number,
   maxPageSize: number,
 ): Promise<SearchPage> {
-  const { targetChemblId, indication: query, maxPhaseMin } = options;
-  const target = { target_chembl_id: targetChemblId, max_phase__gte: maxPhaseMin };
+  const { targets, indication: query, maxPhaseMin } = search;
+  const target = targetFilter(targets, maxPhaseMin);
   if (!query) {
     const { mechanisms, page_meta } = await mechanismWindow(read, {
       ...target,
@@ -296,7 +362,7 @@ async function sourcePage(
 
   const filters = diseaseFilters(query);
   const indicationParams = { max_phase_for_ind__gte: maxPhaseMin, limit: pageSize };
-  if (targetChemblId) {
+  if (targets.length > 0) {
     return await joinedPage(
       read,
       target,
@@ -391,19 +457,32 @@ async function enrich(
   }));
 }
 
-/** Execute reverse drug discovery through the caller's deadline-bound ChEMBL reader. */
+/**
+ * Execute reverse drug discovery through the caller's deadline-bound ChEMBL reader.
+ * The first `targetCap` distinct targets are searched and the rest returned as
+ * `deferredTargetIds`: the evidence partitions by target, so searching those in
+ * another call returns exactly the remainder.
+ */
 export async function searchDrugRecords(
   read: Read,
   options: DrugSearchOptions,
-  maxPageSize: number,
+  { maxPageSize, targetCap }: DrugSearchLimits,
   ctx: Context,
 ): Promise<DrugSearchResult> {
-  if (!options.targetChemblId && !options.indication) {
+  const distinct = [
+    ...new Set(
+      [options.targetChemblId, ...(options.targetChemblIds ?? [])].filter(
+        (id): id is string => id !== undefined,
+      ),
+    ),
+  ];
+  const targets = distinct.slice(0, targetCap);
+  if (targets.length === 0 && !options.indication) {
     throw invalidParams('Supply a target, an indication, or both.');
   }
   const query = JSON.stringify([
     'chembl_search_drugs',
-    options.targetChemblId ?? null,
+    await targetKey(targets),
     options.indication ?? null,
     options.maxPhaseMin ?? null,
     // A joined cursor resumes inside a window, whose size must stay stable across its pages.
@@ -422,15 +501,17 @@ export async function searchDrugRecords(
   const limit = Math.min(options.limit, maxPageSize, ENRICHMENT_BATCH_SIZE);
   const page = await sourcePage(
     read,
-    options,
+    { targets, indication: options.indication, maxPhaseMin: options.maxPhaseMin },
     cursor?.offset ?? 0,
     position.data,
     limit,
     maxPageSize,
   );
+  const deferredTargetIds = distinct.slice(targetCap);
   return {
     items: await enrich(read, page.matches, Math.min(maxPageSize, ENRICHMENT_BATCH_SIZE)),
     nextCursor: page.next ? encodeCursor({ ...page.next, limit, query }) : null,
     totalCount: page.totalCount,
+    ...(deferredTargetIds.length > 0 && { deferredTargetIds }),
   };
 }

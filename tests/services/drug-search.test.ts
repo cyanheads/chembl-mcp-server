@@ -22,11 +22,17 @@ const config = {
 
 const ctx = createMockContext();
 const target = 'CHEMBL1862';
-const mechanism = (id: number, parent: number, form: number, maxPhase: number | null = 4) => ({
+const mechanism = (
+  id: number,
+  parent: number,
+  form: number,
+  maxPhase: number | null = 4,
+  targetId = target,
+) => ({
   mec_id: id,
   parent_molecule_chembl_id: `CHEMBL${parent}`,
   molecule_chembl_id: `CHEMBL${form}`,
-  target_chembl_id: target,
+  target_chembl_id: targetId,
   max_phase: maxPhase,
   action_type: 'INHIBITOR',
 });
@@ -83,6 +89,7 @@ function fakeUpstream(
         .filter(
           (row) =>
             equal('target_chembl_id', row.target_chembl_id) &&
+            includes('target_chembl_id__in', row.target_chembl_id) &&
             (row.max_phase ?? -Infinity) >= phaseFloor('max_phase__gte') &&
             row.mec_id > Number(param('mec_id__gt') ?? -1),
         )
@@ -279,6 +286,205 @@ describe('ChemblService.searchDrugs', () => {
     expect(calls[1]?.searchParams.get('parent_molecule_chembl_id__in')).toBe('CHEMBL10,CHEMBL20');
     expect(calls[1]?.searchParams.get('max_phase_for_ind__gte')).toBe('4');
     expect(calls[3]?.searchParams.get('parent_molecule_chembl_id__in')).toBe('CHEMBL30');
+  });
+
+  it('sends a lone target as target_chembl_id and keys its cursor on that ID', async () => {
+    const calls = fakeUpstream([mechanism(1, 10, 11), mechanism(2, 20, 21)], []);
+    const page = await new ChemblService(config).searchDrugs(
+      { targetChemblId: target, maxPhaseMin: 4, limit: 1 },
+      ctx,
+    );
+    // The request and cursor a 0.7.0 call sends for these filters, byte for byte.
+    expect(calls[0]?.search).toBe(
+      '?target_chembl_id=CHEMBL1862&max_phase__gte=4&limit=1&offset=0&order_by=mec_id&only=molecule_chembl_id%2Cparent_molecule_chembl_id%2Cmec_id%2Ctarget_chembl_id%2Caction_type%2Cmechanism_of_action%2Cmax_phase',
+    );
+    expect(page.nextCursor).toBe(
+      'eyJvZmZzZXQiOjEsImxpbWl0IjoxLCJxdWVyeSI6IltcImNoZW1ibF9zZWFyY2hfZHJ1Z3NcIixcIkNIRU1CTDE4NjJcIixudWxsLDQsMjVdIn0',
+    );
+  });
+
+  it('ends a joined walk with an empty page and no cursor when its last window holds no pair', async () => {
+    fakeUpstream(
+      [mechanism(1, 10, 11), mechanism(2, 20, 21), mechanism(3, 30, 31)],
+      [indication(5, 10, 12)],
+    );
+    const pages = await allPages(new ChemblService({ ...config, maxPageSize: 2 }), {
+      targetChemblId: target,
+      indication: 'D015464',
+      limit: 5,
+    });
+    expect(pages.map((page) => page.items.map((row) => row.mechanism?.mec_id))).toEqual([[1], []]);
+    expect(pages.map((page) => page.nextCursor === null)).toEqual([false, true]);
+  });
+
+  it.each([
+    ['MONDO_0004979', 'MONDO:0004979'],
+    ['efo_0000270', 'efo:0000270'],
+    ['Orphanet_558', 'Orphanet:558'],
+    ['covid_19', 'covid:19'],
+  ])('routes the underscore-form ontology ID %s to the efo_id lookup as %s', async (query, id) => {
+    const calls = fakeUpstream([], []);
+    await new ChemblService(config).searchDrugs({ indication: query, limit: 5 }, ctx);
+    expect(calls.map((call) => call.searchParams.get('efo_id__iexact'))).toEqual([id]);
+  });
+
+  it.each(['hepatitis_c_1', '_0004979', 'type 2_3', 'MONDO_0004979a'])(
+    'keeps %s, which is no underscore-form ontology ID, on the title search',
+    async (query) => {
+      const calls = fakeUpstream([], []);
+      await new ChemblService(config).searchDrugs({ indication: query, limit: 5 }, ctx);
+      expect(
+        calls.map(({ searchParams }) => [
+          searchParams.get('mesh_heading__icontains'),
+          searchParams.get('efo_term__icontains'),
+        ]),
+      ).toEqual([
+        [query, null],
+        [null, query],
+      ]);
+    },
+  );
+
+  it('searches target and target list as one set of distinct IDs in one __in request', async () => {
+    const complex = 'CHEMBL2093872';
+    const calls = fakeUpstream(
+      [
+        mechanism(1, 10, 11, 4, complex),
+        mechanism(2, 20, 21, 4, 'CHEMBL1962'),
+        mechanism(3, 30, 31),
+      ],
+      [],
+    );
+    const result = await new ChemblService(config).searchDrugs(
+      { targetChemblId: 'CHEMBL1962', targetChemblIds: [complex, 'CHEMBL1962', complex], limit: 5 },
+      ctx,
+    );
+    expect(calls[0]?.searchParams.get('target_chembl_id__in')).toBe(`CHEMBL1962,${complex}`);
+    expect(calls[0]?.searchParams.has('target_chembl_id')).toBe(false);
+    expect(result.items.map((row) => row.mechanism?.mec_id)).toEqual([1, 2]);
+    expect(result.totalCount).toBe(2);
+    expect(result).not.toHaveProperty('deferredTargetIds');
+  });
+
+  it('sends one distinct target from either input as the lone-target request and cursor', async () => {
+    const service = new ChemblService(config);
+    const results = [];
+    const searches = [];
+    for (const targets of [
+      { targetChemblId: target },
+      { targetChemblIds: [target] },
+      { targetChemblId: target, targetChemblIds: [target, target] },
+    ]) {
+      const calls = fakeUpstream([mechanism(1, 10, 11), mechanism(2, 20, 21)], []);
+      results.push(await service.searchDrugs({ ...targets, maxPhaseMin: 4, limit: 1 }, ctx));
+      searches.push(calls[0]?.search);
+    }
+    expect(new Set(searches).size).toBe(1);
+    expect(new Set(results.map((page) => page.nextCursor)).size).toBe(1);
+    expect(searches[0]).toContain('target_chembl_id=CHEMBL1862&');
+  });
+
+  it('searches the first 100 distinct targets in the order given and defers the rest', async () => {
+    const ids = Array.from({ length: 101 }, (_, index) => `CHEMBL${index + 1}`);
+    const service = new ChemblService(config);
+    const calls = fakeUpstream([mechanism(1, 10, 11, 4, 'CHEMBL101')], []);
+    const over = await service.searchDrugs(
+      { targetChemblId: 'CHEMBL101', targetChemblIds: ids, limit: 5 },
+      ctx,
+    );
+    // CHEMBL101 leads the set, so CHEMBL100, last in the list, is the one deferred.
+    expect(calls[0]?.searchParams.get('target_chembl_id__in')?.split(',')).toEqual([
+      'CHEMBL101',
+      ...ids.slice(0, 99),
+    ]);
+    expect(over.deferredTargetIds).toEqual(['CHEMBL100']);
+    expect(over.items.map((row) => row.mechanism?.target_chembl_id)).toEqual(['CHEMBL101']);
+
+    fakeUpstream([], []);
+    const atCap = await service.searchDrugs({ targetChemblIds: ids.slice(0, 100), limit: 5 }, ctx);
+    expect(atCap).not.toHaveProperty('deferredTargetIds');
+  });
+
+  it('binds a target-set cursor to the sorted set: a reordered set continues, another set fails, and the size holds', async () => {
+    const [a, b, c] = ['CHEMBL1862', 'CHEMBL2093872', 'CHEMBL1962'];
+    const service = new ChemblService(config);
+    fakeUpstream(
+      [mechanism(1, 10, 11, 4, a), mechanism(2, 20, 21, 4, b), mechanism(3, 30, 31, 4, c)],
+      [],
+    );
+    const first = await service.searchDrugs({ targetChemblIds: [a, b, c], limit: 1 }, ctx);
+    const cursor = first.nextCursor ?? undefined;
+    const { query } = JSON.parse(Buffer.from(cursor ?? '', 'base64url').toString()) as {
+      query: string;
+    };
+    expect(JSON.parse(query)[1]).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+    const reordered = await service.searchDrugs(
+      { targetChemblId: c, targetChemblIds: [a, b], limit: 1, cursor },
+      ctx,
+    );
+    expect(reordered.items.map((row) => row.mechanism?.mec_id)).toEqual([2]);
+    await expect(
+      service.searchDrugs({ targetChemblIds: [a, b], limit: 1, cursor }, ctx),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      data: { reason: 'invalid_cursor' },
+    });
+
+    const many = Array.from({ length: 100 }, (_, index) => `CHEMBL${1_000_000 + index}`);
+    fakeUpstream(
+      [mechanism(1, 10, 11, 4, 'CHEMBL1000000'), mechanism(2, 20, 21, 4, 'CHEMBL1000099')],
+      [],
+    );
+    const wide = await service.searchDrugs({ targetChemblIds: many, limit: 1 }, ctx);
+    expect(wide.nextCursor?.length).toBe(cursor?.length);
+  });
+
+  it('pairs each mechanism of a target set once when its targets interleave across join windows', async () => {
+    const [a, b] = [target, 'CHEMBL2093872'];
+    const calls = fakeUpstream(
+      [
+        mechanism(1, 10, 11, 4, a),
+        mechanism(2, 20, 21, 4, b),
+        mechanism(3, 10, 12, 4, b),
+        mechanism(4, 30, 31, 4, 'CHEMBL999'),
+        mechanism(5, 30, 32, 4, a),
+        mechanism(6, 20, 22, 4, a),
+      ],
+      [indication(11, 10, 13), indication(12, 20, 23), indication(13, 30, 33)],
+    );
+    const pages = await allPages(new ChemblService({ ...config, maxPageSize: 2 }), {
+      targetChemblIds: [a, b],
+      indication: 'D015464',
+      limit: 1,
+    });
+    const pairs = pages.flatMap((page) =>
+      page.items.map((row) => [row.mechanism?.mec_id, row.indication?.drugind_id]),
+    );
+    expect(pairs.toSorted((x, y) => Number(x[0]) - Number(y[0]))).toEqual([
+      [1, 11],
+      [2, 12],
+      [3, 11],
+      [5, 13],
+      [6, 12],
+    ]);
+    const windows = calls.filter((call) => call.pathname.endsWith('/mechanism.json'));
+    expect(windows.map((call) => call.searchParams.get('target_chembl_id__in'))).toEqual(
+      windows.map(() => `${a},${b}`),
+    );
+  });
+
+  it('accepts a target list alone and rejects a search with no target and no indication', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      new ChemblService(config).searchDrugs({ targetChemblIds: [], limit: 1 }, ctx),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.InvalidParams });
+    expect(fetchMock).not.toHaveBeenCalled();
+    fakeUpstream([mechanism(1, 10, 11)], []);
+    await expect(
+      new ChemblService(config).searchDrugs({ targetChemblIds: [target], limit: 1 }, ctx),
+    ).resolves.toMatchObject({ items: [{ mechanism: { mec_id: 1 } }] });
   });
 
   it('honors an offset past the end and rejects a cursor used with changed filters', async () => {

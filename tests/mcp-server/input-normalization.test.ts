@@ -2,7 +2,8 @@
  * @fileoverview Tests for the shared input-edge normalization (#41): the ChEMBL
  * ID and assay_type patterns the input schemas advertise (every raw form a
  * handler maps is admitted, nothing else is, and each stays linear on
- * adversarial input), the ChEMBL ID list input's element parse and bounds (#55),
+ * adversarial input), the ChEMBL ID list inputs' element parse and bounds (#55;
+ * the optional list admits an empty one),
  * the optional canvas_id's blank and minted forms (#45), the molecule-reference
  * and assay_type mappings, and the limit clamp.
  * @module tests/mcp-server/input-normalization
@@ -25,6 +26,7 @@ import {
   OPTIONAL_CHEMBL_ID_INPUT,
   optionalCanvasIdInput,
   optionalChemblIdInput,
+  optionalChemblIdListInput,
   optionalCodeInput,
 } from '@/mcp-server/input-normalization.js';
 
@@ -102,6 +104,25 @@ describe('chemblIdListInput', () => {
     expect(list.safeParse(many(1)).success).toBe(true);
     expect(list.safeParse(many(ID_LIST_CEILING)).success).toBe(true);
     expect(list.safeParse(many(ID_LIST_CEILING + 1)).success).toBe(false);
+  });
+});
+
+describe('optionalChemblIdListInput', () => {
+  const schema = z.object({ ids: optionalChemblIdListInput('Must be a ChEMBL ID.') });
+
+  it('admits an omitted or empty list, and otherwise parses as chemblIdListInput does', () => {
+    const many = (n: number) => Array.from({ length: n }, (_, i) => `CHEMBL${i + 1}`);
+    expect(schema.parse({})).toEqual({});
+    expect(schema.parse({ ids: [] })).toEqual({ ids: [] });
+    expect(schema.parse({ ids: [' chembl2 ', 'CHEMBL1'] })).toEqual({
+      ids: ['CHEMBL2', 'CHEMBL1'],
+    });
+    expect(schema.safeParse({ ids: ['CHEMBL1', 'imatinib'] }).error?.issues[0]).toMatchObject({
+      path: ['ids', 1],
+      message: 'Must be a ChEMBL ID.',
+    });
+    expect(schema.safeParse({ ids: many(ID_LIST_CEILING) }).success).toBe(true);
+    expect(schema.safeParse({ ids: many(ID_LIST_CEILING + 1) }).success).toBe(false);
   });
 });
 

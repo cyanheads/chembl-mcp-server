@@ -55,6 +55,16 @@ export function chemblIdListInput(message: string) {
   return z.array(chemblIdInput(message)).min(1).max(ID_LIST_CEILING);
 }
 
+/**
+ * An optional ChEMBL ID list input: {@link chemblIdListInput} without its one-ID
+ * floor, so an empty list reads as omitted, as a blank optional ID does. It stays
+ * a plain optional `z.array()`, never a `z.preprocess`: mcp-ts-core refuses its
+ * lone-string → array repair on a field that routes through a transform.
+ */
+export function optionalChemblIdListInput(message: string) {
+  return z.array(chemblIdInput(message)).max(ID_LIST_CEILING).optional();
+}
+
 /** An optional ChEMBL ID input, parsed to the canonical ID; a blank reads as unset. */
 export function optionalChemblIdInput(message: string) {
   return z.preprocess(upperOrUnset, z.string().regex(OPTIONAL_CHEMBL_ID_INPUT, message).optional());

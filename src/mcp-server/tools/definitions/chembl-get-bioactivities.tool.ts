@@ -764,7 +764,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'ChEMBL has no record for the requested identifier or structure.',
+      when: 'include_alternate_forms is set and ChEMBL holds no molecule record for molecule_chembl_id, so there is no family to read.',
       recovery:
         'Verify the ChEMBL ID / SMILES, or discover it via chembl_search_molecules or chembl_search_targets.',
       thrownBy: 'service',

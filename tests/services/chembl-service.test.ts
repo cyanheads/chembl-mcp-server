@@ -593,6 +593,32 @@ describe('ChemblService.structureSearch — maxPhaseMin (#50)', () => {
     expect(page).toEqual({ items: [], totalCount: 0, totalCountCapped: false });
   });
 
+  /**
+   * A 404 on the exact route is a miss (#64): nothing came back for max_phase_min
+   * to filter, so the page is marked to read apart from the filtered-out hit above.
+   */
+  it.each([
+    ['under max_phase_min', { maxPhaseMin: 4 }],
+    ['at an offset past the start', { offset: 3 }],
+  ])('marks a 404 on the exact route as a miss %s', async (_label, extra) => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        new Response('', { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
+      ),
+    );
+    const page = await new ChemblService(config).structureSearch(
+      { structure: 'CCO', searchType: 'exact', similarityThreshold: 70, limit: 25, ...extra },
+      ctx(),
+    );
+    expect(page).toEqual({
+      items: [],
+      totalCount: 0,
+      totalCountCapped: false,
+      exactStructureMiss: true,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   /** A substructure route that answers the filtered page and the unfiltered count separately. */
   function substructureRoute(answer: {
     filtered: () => Promise<Response>;
@@ -1254,6 +1280,33 @@ describe('ChemblService.spillActivities — the concurrent spill walk (#16)', ()
     });
     expect((error as { data: object }).data).not.toHaveProperty('retryAttempts');
     expect(viewRequests(fetchMock.mock.calls).map((p) => p.get('offset'))).toEqual(['0', '0']);
+  });
+
+  /**
+   * The activity route answers no row with an empty 200 page, so a 404 on a later
+   * page is the route missing (#64): the walk throws it as the outage it is, on
+   * the one attempt a 404 gets, with time to spare — never as a not_found, and
+   * never as a budget stop that would stage the prefix as a truncated table.
+   */
+  it('fails a 404 on a later page as upstream_unavailable, one attempt, never ending at the budget', async () => {
+    vi.useFakeTimers();
+    const walked = spill({ corpus: { failAt: { offset: 8, status: 404 } } }).catch(
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    const error = await walked;
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        reason: 'upstream_unavailable',
+        recovery: {
+          hint: 'Retry shortly. If it persists, ChEMBL may be down (ChemblService.spillActivities).',
+        },
+      },
+    });
+    expect(viewRequests(fetchMock.mock.calls).filter((p) => p.get('offset') === '8')).toHaveLength(
+      1,
+    );
   });
 
   it('releases its in-flight pages when the consumer stops pulling early', async () => {

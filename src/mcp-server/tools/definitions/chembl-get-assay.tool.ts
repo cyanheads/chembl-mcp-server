@@ -10,6 +10,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { count } from '@/mcp-server/count-noun.js';
 import { chemblIdListInput, ID_LIST_CEILING } from '@/mcp-server/input-normalization.js';
 import { mdInline, mdLineStart } from '@/mcp-server/markdown-text.js';
 import { getChemblService, ID_LOOKUP_CAP } from '@/services/chembl/chembl-service.js';
@@ -82,9 +83,6 @@ const AssaySchema = z
       ),
   })
   .describe('One assay: its provenance and confidence score.');
-
-/** `n` with its noun, plural unless 1: "1 ID", "3 IDs". */
-const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
 
 /**
  * The one notice for the IDs with no record and the IDs past the cap, or

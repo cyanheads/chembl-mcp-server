@@ -12,13 +12,16 @@
  * mechanism/indication page envelope and its truncation signal,
  * getAssays' one `__in` request per call (#55: distinct IDs to the cap, request
  * order, misses, deferred IDs) and getDocuments' wiring onto it with its PubMed ID
- * as a digit string (#54), getTarget normalization, empty-page handling,
- * and the one upstream time budget every request of a call draws on.
+ * as a digit string (#54), getTarget normalization, empty-page handling, the
+ * 404 rule on the molecule, target, and activity list routes (#64: an
+ * exact-structure miss is an empty page marked as one, a list route's 404 an
+ * outage, logged as one where a list read degrades instead of failing), and the
+ * one upstream time budget every request of a call draws on.
  * @module tests/services/chembl-service-fetch
  */
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ASSAY_FIELDS,
@@ -144,6 +147,13 @@ async function captureThrow(run: () => Promise<unknown>): Promise<unknown> {
     return err;
   }
   throw new Error('expected the call to throw, but it resolved');
+}
+
+/** Pull an activity walk to its end, or to the failure that ends it. */
+async function drain(rows: AsyncIterable<unknown>): Promise<void> {
+  for await (const _row of rows) {
+    // The rows are not under test; how the walk ends is.
+  }
 }
 
 describe('ChemblService — request URL construction', () => {
@@ -364,6 +374,140 @@ describe('ChemblService — upstream error sanitization (no leak)', () => {
         reason: 'upstream_unavailable',
         recovery: { hint: expect.stringContaining(operation) },
       });
+    },
+  );
+
+  /**
+   * The molecule, target, and activity list routes answer no match with an empty
+   * 200 page as well, so a 404 there is the route missing (#64): an outage naming
+   * the operation, never a not_found whose recovery sends the caller back to the
+   * same search. A target name walk fails on its preferred-name request, fresh or
+   * continued; its synonym and overlap lookups fail with it here. An activity walk
+   * fails on its first page, the inline stream and the spill alike.
+   */
+  const listStructureSearch =
+    (searchType: 'similarity' | 'substructure', maxPhaseMin?: number) => (svc: ChemblService) =>
+      svc.structureSearch(
+        { structure: 'CCO', searchType, similarityThreshold: 70, limit: 25, maxPhaseMin },
+        ctx(),
+      );
+  it.each<[string, string, (svc: ChemblService) => Promise<unknown>]>([
+    [
+      'a name search',
+      'ChemblService.searchMolecules',
+      (svc) => svc.searchMolecules({ query: 'aspirin', limit: 25 }, ctx()),
+    ],
+    [
+      'a filtered identifier-shaped name search',
+      'ChemblService.searchMolecules',
+      (svc) => svc.searchMolecules({ query: 'CHEMBL25', maxPhaseMin: 4, limit: 25 }, ctx()),
+    ],
+    [
+      'a similarity search',
+      'ChemblService.structureSearch.similarity',
+      listStructureSearch('similarity'),
+    ],
+    [
+      'a substructure search',
+      'ChemblService.structureSearch.substructure',
+      listStructureSearch('substructure'),
+    ],
+    [
+      'a filtered substructure search and its unfiltered count',
+      'ChemblService.structureSearch.substructure',
+      listStructureSearch('substructure', 4),
+    ],
+    [
+      'a target lookup by accession',
+      'ChemblService.searchTargets',
+      (svc) => svc.searchTargets({ accession: 'P00533', limit: 25 }, ctx()),
+    ],
+    [
+      'a target lookup by target ID',
+      'ChemblService.searchTargets',
+      (svc) => svc.searchTargets({ targetChemblId: 'CHEMBL203', limit: 25 }, ctx()),
+    ],
+    [
+      'a fresh target name search',
+      'ChemblService.searchTargets',
+      (svc) => svc.searchTargets({ query: 'kinase', limit: 25 }, ctx()),
+    ],
+    [
+      'a merged target name continuation',
+      'ChemblService.searchTargets',
+      (svc) =>
+        svc.searchTargets(
+          {
+            query: 'kinase',
+            limit: 25,
+            namePosition: { mode: 'merged', preferredOffset: 1, synonymOffset: 1 },
+          },
+          ctx(),
+        ),
+    ],
+    [
+      'a preferred-only target name continuation',
+      'ChemblService.searchTargets',
+      (svc) =>
+        svc.searchTargets(
+          {
+            query: 'kinase',
+            limit: 25,
+            namePosition: { mode: 'preferred_only', preferredOffset: 2 },
+          },
+          ctx(),
+        ),
+    ],
+    [
+      'a drug search by target',
+      'ChemblService.searchDrugs',
+      (svc) => svc.searchDrugs({ targetChemblId: 'CHEMBL1862', limit: 25 }, ctx()),
+    ],
+    [
+      'a drug search by indication',
+      'ChemblService.searchDrugs',
+      (svc) => svc.searchDrugs({ indication: 'asthma', limit: 25 }, ctx()),
+    ],
+    [
+      'an activity count',
+      'ChemblService.countActivities',
+      (svc) => svc.countActivities({ targetChemblId: 'CHEMBL203' }, ctx()),
+    ],
+    [
+      'an inline activity page',
+      'ChemblService.streamActivities',
+      (svc) => drain(svc.streamActivities({ targetChemblId: 'CHEMBL203' }, ctx())),
+    ],
+    [
+      'the first spill page',
+      'ChemblService.spillActivities',
+      (svc) =>
+        drain(
+          svc.spillActivities({ targetChemblId: 'CHEMBL203' }, ctx(), {
+            deadline: new CallDeadline(CALL_DEADLINE_MS),
+            maxRows: config.maxSpillRows,
+            onTotal: () => {},
+            onDeadline: () => {},
+          }),
+        ),
+    ],
+  ])(
+    'sanitizes a 404 on %s to a clean upstream_unavailable carrying no internals',
+    async (_label, operation, run) => {
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(new Response(SECRET_BODY, { status: 404, statusText: 'Not Found' })),
+      );
+      const thrown = await captureThrow(() => run(new ChemblService(config)));
+      expectLeakFree(thrown);
+      expect((thrown as McpError).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect((thrown as McpError).data).toEqual({
+        reason: 'upstream_unavailable',
+        recovery: { hint: `Retry shortly. If it persists, ChEMBL may be down (${operation}).` },
+      });
+      // A 404 is not transient: each request goes out once, never a retry ladder.
+      const urls = fetchMock.mock.calls.map((_call, i) => calledUrl(i));
+      expect(urls.length).toBeGreaterThan(0);
+      expect(new Set(urls).size).toBe(urls.length);
     },
   );
 
@@ -726,6 +870,24 @@ describe('ChemblService — one upstream time budget per call (#33)', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    it('answers a 404 with null, logging it as the activity route missing, not as a miss', async () => {
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(new Response(SECRET_BODY, { status: 404, statusText: 'Not Found' })),
+      );
+      const c = ctx();
+      const { value, error } = await settleUnderFakeTimers(
+        service().findStandardTypeSpelling(opts, c),
+      );
+      expect(error).toBeUndefined();
+      expect(value).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(
+        (c.log as MockContextLogger).calls
+          .filter((call) => call.level === 'debug')
+          .map((call) => call.data),
+      ).toContainEqual({ reason: 'upstream_unavailable' });
+    });
+
     it('rethrows a caller abort during the lookup rather than answering null', async () => {
       fetchMock.mockImplementation(neverAnswers);
       const controller = new AbortController();
@@ -920,14 +1082,15 @@ describe('ChemblService — a query SMILES ChEMBL cannot parse (#43)', () => {
       JsonRpcErrorCode.ValidationError,
       'invalid_query',
     ],
+    // A list route answers no match with an empty 200, so its 404 is the route gone (#64).
     [
       '404',
       'similarity',
       404,
       SIMILARITY_UNPARSEABLE_BODY,
       1,
-      JsonRpcErrorCode.NotFound,
-      'not_found',
+      JsonRpcErrorCode.ServiceUnavailable,
+      'upstream_unavailable',
     ],
   ] as const)(
     'reads a marker body under HTTP %s on a %s search as that status, never invalid_structure',
@@ -954,13 +1117,34 @@ describe('ChemblService — a query SMILES ChEMBL cannot parse (#43)', () => {
     });
   });
 
-  it('keeps a 404 on an exact-structure lookup as not_found, one attempt', async () => {
-    fetchMock.mockResolvedValue(new Response('Not found', { status: 404 }));
+  it('keeps a 400 on an exact-structure lookup as invalid_query, one attempt', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ error_message: 'bad query' }, 400));
     const { error } = await settleUnderFakeTimers(structureSearch('exact'));
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(error).toMatchObject({
-      code: JsonRpcErrorCode.NotFound,
-      data: { reason: 'not_found' },
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_query' },
+    });
+  });
+
+  /**
+   * ChEMBL answers an exact lookup with the same empty `text/html` 404 for a
+   * structure it does not hold, a SMILES it cannot read, and a held compound
+   * written other than its canonical SMILES (#64): a miss, marked so the tool can
+   * tell it from a hit max_phase_min filtered out.
+   */
+  it('answers a 404 on an exact-structure lookup with an empty page marked as a miss, one attempt', async () => {
+    fetchMock.mockResolvedValue(
+      new Response('', { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
+    );
+    const { value, error } = await settleUnderFakeTimers(structureSearch('exact'));
+    expect(error).toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(value).toEqual({
+      items: [],
+      totalCount: 0,
+      totalCountCapped: false,
+      exactStructureMiss: true,
     });
   });
 });
@@ -1596,6 +1780,64 @@ describe('ChemblService.getDrugInfo — per-list state (#6, #11)', () => {
     expect(info.mechanisms_status).toBe('complete');
     expect(info.mechanisms_total_count).toBe(0);
     expect(info.mechanisms_failure).toBeNull();
+  });
+
+  /**
+   * Every drug-info list is a list route, which answers no row with an empty 200
+   * page, so a 404 on one is the route missing (#64). The list degrades to failed
+   * as any rejected list does, and its warning log (client-visible) names the
+   * outage, never a not_found whose hint sends the caller back to the molecule ID.
+   * Read in full, then counted for left-out sections; the family read runs either way.
+   */
+  it.each([
+    [
+      'read in full',
+      new Set(['mechanisms', 'indications', 'warnings'] as const),
+      [
+        'ChemblService.getMechanisms',
+        'ChemblService.getIndications',
+        'ChemblService.getWarnings',
+        'ChemblService.getFamilyFlags',
+      ],
+    ],
+    [
+      'counted',
+      new Set<never>(),
+      [
+        'ChemblService.countFamilyRows(mechanisms)',
+        'ChemblService.countFamilyRows(indications)',
+        'ChemblService.countFamilyRows(warnings)',
+        'ChemblService.getFamilyFlags',
+      ],
+    ],
+  ])('logs a 404 on every list %s as an outage', async (_label, sections, reads) => {
+    fetchMock.mockImplementation((input: string) =>
+      Promise.resolve(
+        input.includes('/molecule/')
+          ? jsonResponse({ molecule_chembl_id: 'CHEMBL25', pref_name: 'ASPIRIN', max_phase: '4' })
+          : new Response(SECRET_BODY, { status: 404, statusText: 'Not Found' }),
+      ),
+    );
+    const c = ctx();
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL25', c, { sections });
+    expect(info).toMatchObject({
+      mechanisms_status: 'failed',
+      mechanisms_failure: 'upstream_error',
+      indications_status: 'failed',
+      indications_failure: 'upstream_error',
+      warnings_status: 'failed',
+      warnings_failure: 'upstream_error',
+      family_read: { status: 'failed', failure: 'upstream_error' },
+    });
+    const warnings = (c.log as MockContextLogger).calls.filter((call) => call.level === 'warning');
+    expect(warnings.map((call) => call.data)).toEqual(
+      reads.map((read) => ({
+        reason: {
+          reason: 'upstream_unavailable',
+          recovery: { hint: `Retry shortly. If it persists, ChEMBL may be down (${read}).` },
+        },
+      })),
+    );
   });
 
   it('marks a list complete when the upstream total equals the rows returned', async () => {
@@ -2316,6 +2558,229 @@ describe("ChemblService.getDrugInfo — the family's withdrawal, boxed warning, 
     expect(await new ChemblService(config).getDrugInfo('CHEMBL1201352', ctx())).toMatchObject({
       withdrawn: null,
       black_box_warning: null,
+    });
+  });
+});
+
+describe('ChemblService.getDrugInfo — sections (#65)', () => {
+  /** The query params of each request to `resource`, as `key=value` pairs in sent order. */
+  const sent = (resource: string) => paramsOf(resource).map((params) => [...params.entries()]);
+
+  it("counts a left-out list in one limit=1 request with its full read's filters, naming only the row ID", async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(IMATINIB));
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL1642', ctx(), {
+      indicationPhaseMin: 2,
+      sections: new Set(['mechanisms']),
+    });
+    expect(sent('mechanism.json')).toEqual([
+      [
+        ['parent_molecule_chembl_id', 'CHEMBL941'],
+        ['limit', '1000'],
+      ],
+    ]);
+    expect(sent('drug_indication.json')).toEqual([
+      [
+        ['parent_molecule_chembl_id', 'CHEMBL941'],
+        ['max_phase_for_ind__gte', '2'],
+        ['only', 'drugind_id'],
+        ['limit', '1'],
+      ],
+    ]);
+    // The phase floor is the indications' alone.
+    expect(sent('drug_warning.json')).toEqual([
+      [
+        ['parent_molecule_chembl_id', 'CHEMBL941'],
+        ['only', 'warning_id'],
+        ['limit', '1'],
+      ],
+    ]);
+    // Four of the family's five indication rows reach phase 2; it files no warning.
+    expect(info).toMatchObject({
+      mechanisms_status: 'complete',
+      mechanisms_total_count: 2,
+      indications: [],
+      indications_status: 'truncated',
+      indications_total_count: 4,
+      indications_rows_fetched: 0,
+      indications_failure: null,
+      warnings: [],
+      warnings_status: 'complete',
+      warnings_total_count: 0,
+      warnings_failure: null,
+    });
+    expect(info.mechanisms).toHaveLength(2);
+
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(drugFamilyUpstream(ROFECOXIB));
+    const mechanisms = await new ChemblService(config).getDrugInfo('CHEMBL122', ctx(), {
+      sections: new Set(['warnings']),
+    });
+    expect(sent('mechanism.json')).toEqual([
+      [
+        ['parent_molecule_chembl_id', 'CHEMBL122'],
+        ['only', 'mec_id'],
+        ['limit', '1'],
+      ],
+    ]);
+    expect(mechanisms).toMatchObject({
+      mechanisms: [],
+      mechanisms_status: 'truncated',
+      mechanisms_total_count: 1,
+      warnings_status: 'complete',
+      warnings_total_count: 2,
+    });
+    expect(mechanisms.warnings).toHaveLength(2);
+  });
+
+  it('reports the same flags, phase, and approval year whatever sections holds', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(ROSIGLITAZONE));
+    const service = new ChemblService(config);
+    for (const options of [
+      {},
+      { sections: new Set(['mechanisms'] as const) },
+      { sections: new Set(['indications'] as const) },
+      { sections: new Set(['warnings'] as const) },
+    ]) {
+      // The boxed warning is filed on the salt alone, the withdrawal on both forms.
+      expect(await service.getDrugInfo('CHEMBL121', ctx(), options)).toMatchObject({
+        max_phase: 4,
+        first_approval: 1999,
+        withdrawn: true,
+        black_box_warning: true,
+        family_read: { status: 'complete', failure: null },
+      });
+    }
+  });
+
+  it.each([
+    ['no page_meta', { drug_warnings: [] }],
+    ['no total', { drug_warnings: [], page_meta: {} }],
+    ['a negative total', { drug_warnings: [], page_meta: { total_count: -1 } }],
+    ['a string total', { drug_warnings: [], page_meta: { total_count: '4' } }],
+  ])('fails a count ChEMBL answers with %s, never reading it as 0', async (_label, body) => {
+    const family = drugFamilyUpstream(ROFECOXIB);
+    fetchMock.mockImplementation((input: string) =>
+      new URL(input).pathname.endsWith('/drug_warning.json')
+        ? Promise.resolve(jsonResponse(body))
+        : family(input),
+    );
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL122', ctx(), {
+      sections: new Set(['mechanisms', 'indications']),
+    });
+    expect(info).toMatchObject({
+      warnings: [],
+      warnings_status: 'failed',
+      warnings_total_count: null,
+      warnings_failure: 'upstream_error',
+      mechanisms_status: 'complete',
+      indications_status: 'complete',
+    });
+  });
+
+  it('reports a rejected count as a failed list, failing neither the call nor the other lists', async () => {
+    const family = drugFamilyUpstream(ROFECOXIB);
+    fetchMock.mockImplementation((input: string) =>
+      new URL(input).pathname.endsWith('/drug_indication.json')
+        ? Promise.resolve(jsonResponse({ error_message: 'boom' }, REJECTED_STATUS))
+        : family(input),
+    );
+    const c = ctx();
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL122', c, {
+      sections: new Set(['mechanisms']),
+    });
+    expect(info).toMatchObject({
+      mechanisms_status: 'complete',
+      indications_status: 'failed',
+      indications_total_count: null,
+      indications_rows_fetched: null,
+      indications_failure: 'upstream_error',
+      warnings_status: 'truncated',
+      warnings_total_count: 2,
+    });
+    // Logged under the read that failed: the count, not the full read it stood in for.
+    expect(
+      (c.log as MockContextLogger).calls
+        .filter((call) => call.level === 'warning')
+        .map((call) => call.msg),
+    ).toEqual([
+      'ChemblService.countFamilyRows(indications) failed — reporting the list as failed, not empty.',
+    ]);
+  });
+
+  describe('on the call deadline', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /**
+     * The anchor answers after 4 s, the mechanism list at once, and the two counts
+     * never: they start beside the full reads, share the 10 s budget left, and
+     * settle as failed lists that ran out of time, not as a failed call.
+     */
+    it('counts left-out lists beside the full reads, timing them out inside the one budget', async () => {
+      const family = drugFamilyUpstream(IMATINIB);
+      const startedAt = Date.now();
+      const starts: Array<[string, number]> = [];
+      fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+        const url = new URL(input);
+        starts.push([url.pathname.replace('/chembl/api/data/', ''), Date.now() - startedAt]);
+        if (url.pathname.includes('/molecule/')) {
+          return new Promise((resolve) => setTimeout(() => resolve(family(input)), 4_000));
+        }
+        return url.searchParams.get('limit') === '1' ? neverAnswers(input, init) : family(input);
+      });
+      const { value, elapsedMs } = await settleUnderFakeTimers(
+        new ChemblService({ ...config, requestTimeoutMs: 30_000 }).getDrugInfo('CHEMBL941', ctx(), {
+          deadline: new CallDeadline(10_000),
+          sections: new Set(['mechanisms']),
+        }),
+      );
+      expect(value).toMatchObject({
+        mechanisms_status: 'complete',
+        mechanisms_total_count: 2,
+        indications_status: 'failed',
+        indications_failure: 'timeout',
+        indications_total_count: null,
+        warnings_status: 'failed',
+        warnings_failure: 'timeout',
+        family_read: { status: 'complete' },
+      });
+      // Every list request starts once the anchor lands, before any has settled.
+      expect(
+        starts
+          .slice(1)
+          .map(([path]) => path)
+          .sort(),
+      ).toEqual(['drug_indication.json', 'drug_warning.json', 'mechanism.json', 'molecule.json']);
+      for (const [, start] of starts.slice(1)) expect(start).toBe(4_000);
+      expect(elapsedMs).toBeGreaterThanOrEqual(10_000);
+      expect(elapsedMs).toBeLessThan(11_000);
+    });
+
+    it('surfaces a caller abort during the counts as the abort, never as failed lists', async () => {
+      const family = drugFamilyUpstream(IMATINIB);
+      fetchMock.mockImplementation((input: string, init?: RequestInit) =>
+        new URL(input).searchParams.get('limit') === '1'
+          ? neverAnswers(input, init)
+          : family(input),
+      );
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 2_000);
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(
+        new ChemblService(config).getDrugInfo(
+          'CHEMBL941',
+          createMockContext({ tenantId: 'default', signal: controller.signal }),
+          { sections: new Set(['mechanisms']) },
+        ),
+      );
+      expect(value).toBeUndefined();
+      expect(error).toMatchObject({ name: 'AbortError' });
+      expect(error).not.toBeInstanceOf(McpError);
+      expect(elapsedMs).toBeLessThan(3_000);
     });
   });
 });

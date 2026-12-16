@@ -186,7 +186,8 @@ export interface Indication {
  * - `complete` — every row ChEMBL records is present. An empty array here is a
  *   fact about the molecule.
  * - `truncated` — the single-request page cap bounded the list, so the array is a
- *   prefix of `*_total_count` rows.
+ *   prefix of `*_total_count` rows; or the caller left the list out, so it was
+ *   counted, not read — no row fetched, `*_total_count` rows recorded.
  * - `failed` — the upstream request did not succeed ({@link ListFailure} says
  *   why), so the empty array is unknown data, NOT evidence that no rows exist.
  */
@@ -409,6 +410,13 @@ export interface Page<T> {
 
 /** A page of a molecule search, whose route may stop counting at a ceiling. */
 export interface MoleculePage extends Page<Molecule> {
+  /**
+   * Set only on an exact structure search ChEMBL answered with 404: no compound
+   * in ChEMBL has that canonical SMILES. The route sends the same 404 for a SMILES
+   * it cannot read and for a compound it holds written other than its canonical
+   * SMILES. Absent on every other page, an exact hit `maxPhaseMin` dropped included.
+   */
+  exactStructureMiss?: true;
   /**
    * `totalCount` is a lower bound rather than a count: the search route's ceiling
    * (at least that many compounds match, and ChEMBL serves no row past it), or a

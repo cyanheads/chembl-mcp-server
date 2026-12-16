@@ -8,15 +8,21 @@
  * through Promise.allSettled; each list reports its retrieval state (complete /
  * truncated / failed) so a bounded or failed list can never read as an
  * authoritative empty one, and the notice says when the family read failed or was
- * cut short.
+ * cut short. A list the caller leaves out of `sections` is counted rather than
+ * read and reports through the same three states, with the notice naming it.
  * @module mcp-server/tools/definitions/chembl-get-drug-info
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { count } from '@/mcp-server/count-noun.js';
 import { moleculeRefInput } from '@/mcp-server/input-normalization.js';
 import { mdInline, mdLineStart } from '@/mcp-server/markdown-text.js';
-import { getChemblService } from '@/services/chembl/chembl-service.js';
+import {
+  DRUG_INFO_SECTIONS,
+  type DrugInfoSection,
+  getChemblService,
+} from '@/services/chembl/chembl-service.js';
 import type { DrugInfo, ListFailure, ListStatus } from '@/services/chembl/types.js';
 
 const ReferencesSchema = z
@@ -184,7 +190,7 @@ const ListFailureSchema = z.enum(['timeout', 'upstream_error']).nullable();
  * words its truncation by the rows fetched.
  */
 const statusDescription = (label: 'mechanism' | 'indication' | 'warning') =>
-  `Retrieval state of the ${label} list. "complete" = every row ChEMBL records for the molecule and its alternate forms is present, so an empty array is a fact about the molecule. "truncated" = the single-request page cap bounded the list, so the array ${label === 'indication' ? 'holds the indications of the rows fetched (indications_rows_fetched, fewer than indications_total_count)' : `is a prefix of ${label}s_total_count rows`}. "failed" = the list was not retrieved (the request ran out of time or ChEMBL answered with an error, as ${label}s_failure says), so the empty array is unknown data, NOT evidence that none exist — re-call chembl_get_drug_info to retry.`;
+  `Retrieval state of the ${label} list. "complete" = every row ChEMBL records for the molecule and its alternate forms is present, so an empty array is a fact about the molecule. "truncated" = the single-request page cap bounded the list, so the array ${label === 'indication' ? 'holds the indications of the rows fetched (indications_rows_fetched, fewer than indications_total_count)' : `is a prefix of ${label}s_total_count rows`}; or sections left the list out, so it was counted, not read: the array is empty and ${label}s_total_count is the rows ChEMBL records${label === 'indication' ? ' (indications_rows_fetched 0)' : ''}. "failed" = the list was not retrieved (the request ran out of time or ChEMBL answered with an error, as ${label}s_failure says), so the empty array is unknown data, NOT evidence that none exist — re-call chembl_get_drug_info to retry.`;
 
 /** Per-list description of why a `failed` list failed. */
 const failureDescription = (label: 'mechanism' | 'indication' | 'warning') =>
@@ -212,15 +218,19 @@ const LIST_NAMES = new Intl.ListFormat('en', { style: 'long', type: 'conjunction
  * can never be clobbered by a failure disclosure or the reverse — and the
  * research-compound reading is asserted only when the mechanism and indication
  * lists BOTH came back complete and empty, since an upstream failure is not
- * evidence about the molecule.
+ * evidence about the molecule. A list missing from `sections` was counted, not
+ * read: it is named with its count, and never described by the page cap.
  */
 function buildNotice(
   id: string,
   info: DrugInfoOutput,
   familyRead: DrugInfo['family_read'],
+  sections: ReadonlySet<DrugInfoSection>,
 ): string | undefined {
   const mechanisms = {
     label: 'mechanisms',
+    noun: 'mechanism',
+    requested: sections.has('mechanisms'),
     shown: info.mechanisms.length,
     // A mechanism row is one mechanism, so the rows fetched are the ones shown.
     rows: info.mechanisms.length,
@@ -230,6 +240,8 @@ function buildNotice(
   };
   const indications = {
     label: 'indications',
+    noun: 'indication',
+    requested: sections.has('indications'),
     shown: info.indications.length,
     rows: info.indications_rows_fetched,
     status: info.indications_status,
@@ -238,6 +250,8 @@ function buildNotice(
   };
   const warnings = {
     label: 'warnings',
+    noun: 'warning',
+    requested: sections.has('warnings'),
     shown: info.warnings.length,
     // A warning row is one warning, as a mechanism row is one mechanism.
     rows: info.warnings.length,
@@ -247,6 +261,10 @@ function buildNotice(
   };
   const lists = [mechanisms, indications, warnings];
   const clauses: string[] = [];
+  const atPhaseMin =
+    info.indication_phase_min === undefined
+      ? ''
+      : ` at phase ${info.indication_phase_min} or higher`;
 
   /**
    * A list that ran out of time was never turned away, so it is never worded as
@@ -285,9 +303,9 @@ function buildNotice(
     );
   }
 
-  for (const { label, shown, rows, status, total } of lists) {
+  for (const { label, requested, shown, rows, status, total } of lists) {
     // Both counts are non-null whenever the status is truncated; the check narrows the type.
-    if (status !== 'truncated' || total === null || rows === null) continue;
+    if (!requested || status !== 'truncated' || total === null || rows === null) continue;
     /**
      * An indication total counts rows, several of which merge into one indication,
      * so each unfetched row adds at most one indication — and can raise the phase
@@ -295,8 +313,23 @@ function buildNotice(
      */
     clauses.push(
       label === 'indications'
-        ? `Only ${shown} indications were returned — the single-request page cap fetched ${rows} of the ${total} indication rows ChEMBL records for this family${info.indication_phase_min === undefined ? '' : ` at phase ${info.indication_phase_min} or higher`}, so up to ${total - rows} more indications are not reachable through this tool, and each shown indication's max_phase_for_ind and forms are lower bounds: the rows not fetched can raise a phase or add a form.`
+        ? `Only ${shown} indications were returned — the single-request page cap fetched ${rows} of the ${total} indication rows ChEMBL records for this family${atPhaseMin}, so up to ${total - rows} more indications are not reachable through this tool, and each shown indication's max_phase_for_ind and forms are lower bounds: the rows not fetched can raise a phase or add a form.`
         : `Only ${shown} of ${total} ${label} were returned — the single-request page cap bounded the list, so the remaining ${total - shown} are not reachable through this tool.`,
+    );
+  }
+
+  const leftOut = lists.filter((list) => !list.requested);
+  const [first] = leftOut;
+  if (first) {
+    const several = leftOut.length > 1;
+    // A count that failed is unknown; the failure clause above names it.
+    const counts = leftOut.map(({ noun, total }) =>
+      total === null
+        ? `an unknown number of ${noun} rows`
+        : `${count(total, `${noun} row`)}${noun === 'indication' ? atPhaseMin : ''}`,
+    );
+    clauses.push(
+      `${LIST_NAMES.format(leftOut.map((list) => list.label))} ${several ? 'were' : 'was'} left out by sections, so ${several ? 'those arrays are' : 'that array is'} empty without being read: ChEMBL records ${LIST_NAMES.format(counts)} for this family. Add ${several ? "a list's name" : `"${first.label}"`} to sections to read it.`,
     );
   }
 
@@ -307,8 +340,12 @@ function buildNotice(
     indications.status === 'complete' &&
     indications.shown === 0
   ) {
+    // A list left out is only counted, so omitting the floor alone would still count it.
+    const recipe = indications.requested
+      ? 'Omit indication_phase_min'
+      : 'Omit indication_phase_min and add "indications" to sections';
     clauses.push(
-      `No indications reached phase ${info.indication_phase_min} or higher for ${id}. Omit indication_phase_min to see all recorded indications.`,
+      `No indications reached phase ${info.indication_phase_min} or higher for ${id}. ${recipe} to see all recorded indications.`,
     );
   } else if (
     info.indication_phase_min === undefined &&
@@ -349,6 +386,14 @@ function renderListState(
     return `${head} | ${label}_failure: ${failure ?? '—'}\n— not retrieved: ${why}, so this list is unknown, not empty. Re-call to retry.`;
   }
   if (status === 'truncated') {
+    /**
+     * A list truncated with no row fetched is one sections left out and only
+     * counted, or a full read whose total outran an empty page. format() cannot
+     * see sections, so the line names no cause; the notice, which can, does.
+     */
+    if ((rows ?? shown) === 0 && total !== null) {
+      return `${head} — none read of the ${count(total, 'row')} ChEMBL records; the notice says why`;
+    }
     return rows === undefined
       ? `${head} — showing ${shown} of ${total}; the remaining ${(total ?? 0) - shown} were not returned`
       : `${head} — showing ${shown}; the page cap fetched ${rows} of the ${total} rows, so up to ${(total ?? 0) - (rows ?? 0)} more were not returned, and the phases and forms shown are lower bounds`;
@@ -384,7 +429,7 @@ function renderReferences(refs: z.infer<typeof ReferencesSchema>): string[] {
 export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
   title: 'chembl-get-drug-info',
   description:
-    'Drug pharmacology from ChEMBL: mechanisms of action and their targets, indications and their phases, withdrawal and boxed-warning records, and the sources ChEMBL cites for each. The molecule_chembl_id can identify the parent, a salt, or another alternate form. Both flags and every list cover the family under parent_molecule_chembl_id, including isotope-labelled forms. max_phase and first_approval describe the queried form. Withdrawn drugs retain phase 4; read withdrawn and warnings for market status. Set indication_phase_min to filter indication rows before merging by MeSH/EFO pair. Each indication keeps the contributing forms, their own phases, and distinct references. A mechanism\'s target_chembl_id chains into chembl_get_bioactivities. Each list marks its retrieval state: "complete" covers the selected rows, "truncated" hit the page cap, and "failed" leaves the list and its count unknown; see the matching *_failure.',
+    'Drug pharmacology from ChEMBL: mechanisms of action and their targets, indications and their phases, withdrawal and boxed-warning records, and the sources ChEMBL cites for each. The molecule_chembl_id can identify the parent, a salt, or another alternate form. Both flags and every list cover the family under parent_molecule_chembl_id, including isotope-labelled forms. max_phase and first_approval describe the queried form. Withdrawn drugs retain phase 4; read withdrawn and warnings for market status. Set indication_phase_min to filter indication rows before merging by MeSH/EFO pair. Each indication keeps the contributing forms, their own phases, and distinct references. A mechanism\'s target_chembl_id chains into chembl_get_bioactivities. Set sections to return only some of the three lists; a list left out is counted, not read. Each list marks its retrieval state: "complete" covers the selected rows, "truncated" hit the page cap or was left out by sections, and "failed" leaves the list and its count unknown; see the matching *_failure.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     indication_phase_min: z
@@ -398,6 +443,12 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
     molecule_chembl_id: moleculeRefInput.describe(
       'ChEMBL molecule ID (from chembl_search_molecules), e.g. "CHEMBL939" for gefitinib, or the molecule\'s standard InChIKey, e.g. "XGALLCVXEZPNRQ-UHFFFAOYSA-N". A salt or other alternate form answers with its parent\'s family, the same as the parent.',
     ),
+    sections: z
+      .array(z.enum(DRUG_INFO_SECTIONS))
+      .optional()
+      .describe(
+        'The lists to return, e.g. ["mechanisms"]: any of "mechanisms", "indications", and "warnings". Omit for all three. A list left out is counted, not read: its array comes back empty, "truncated" at the rows ChEMBL records for it, or "complete" when it records none. The header, withdrawn and black_box_warning included, is the same whatever this selects.',
+      ),
   }),
   output: z.object({
     molecule_chembl_id: z
@@ -471,7 +522,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       .string()
       .optional()
       .describe(
-        "Disclosure of anything the lists and the family-level fields do not say for themselves: a list whose upstream fetch timed out or failed (so its emptiness means nothing), a list the page cap bounded, a read of the family's forms that failed or was cut short (so withdrawn and black_box_warning may not cover every form), or — only when the mechanism and indication lists both came back complete and empty — that the molecule may be a research compound rather than a drug.",
+        "Disclosure of anything the lists and the family-level fields do not say for themselves: a list whose upstream fetch timed out or failed (so its emptiness means nothing), a list the page cap bounded, a list sections left out (with the rows ChEMBL records for it), a read of the family's forms that failed or was cut short (so withdrawn and black_box_warning may not cover every form), or — only when the mechanism and indication lists both came back complete and empty — that the molecule may be a research compound rather than a drug.",
       ),
   },
 
@@ -494,15 +545,17 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
   ],
 
   async handler(input, ctx) {
+    // An empty list asks for every section, as an omitted one does; a repeated name counts once.
+    const sections = new Set(input.sections?.length ? input.sections : DRUG_INFO_SECTIONS);
     // The schema has trimmed the reference and uppercased a ChEMBL ID or InChIKey.
     const { family_read: familyRead, ...info } = await getChemblService().getDrugInfo(
       input.molecule_chembl_id,
       ctx,
-      { indicationPhaseMin: input.indication_phase_min },
+      { indicationPhaseMin: input.indication_phase_min, sections },
     );
     // One notice writer for every list and the family read — independent writers
     // would clobber each other on the single notice string.
-    const notice = buildNotice(info.molecule_chembl_id, info, familyRead);
+    const notice = buildNotice(info.molecule_chembl_id, info, familyRead, sections);
     if (notice) ctx.enrich.notice(notice);
     return info;
   },
