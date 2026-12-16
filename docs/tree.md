@@ -1,6 +1,6 @@
 # chembl-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 01:07:13
+Generated on: 2026-12-16 20:12:35
 
 ```text
 chembl-mcp-server/
@@ -169,6 +169,7 @@ chembl-mcp-server/
 │   │   │       ├── chembl-search-drugs.tool.ts
 │   │   │       ├── chembl-search-molecules.tool.ts
 │   │   │       └── chembl-search-targets.tool.ts
+│   │   ├── count-noun.ts
 │   │   ├── input-normalization.ts
 │   │   └── markdown-text.ts
 │   ├── services/
@@ -237,6 +238,7 @@ chembl-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

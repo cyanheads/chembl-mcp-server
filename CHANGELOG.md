@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-16
+
+chembl_get_drug_info reads only the lists you choose, chembl_search_drugs searches several targets as one set, and empty searches and upstream 404s now report what actually happened.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-11-27 · ⚠️ Breaking
 
 Find drugs by target or indication and trace the evidence back to ChEMBL source records.
