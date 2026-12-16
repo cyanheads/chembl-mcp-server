@@ -18,6 +18,7 @@
 /node_modules/.vitest-cache/
 /logs/
 /.cache/
+/.tsbuildinfo*
 /.github/
 /.vscode/
 /.claude-plugin/
@@ -36,7 +37,6 @@
 /biome.json
 /tsconfig*.json
 /vitest.config.ts
-# Local build and OS artifacts the template does not list.
-/.tsbuildinfo
+# Local OS artifacts the template does not list.
 /.DS_Store
 /dist/**/.DS_Store
