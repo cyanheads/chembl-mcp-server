@@ -1047,13 +1047,40 @@ describe('ChemblService — one upstream time budget per call (#33)', () => {
           answersAfter(200, () => jsonResponse({}, 503)),
         ],
       ],
-    ])('sends a failing read at most four times when %s', async (_label, behaviors) => {
+      [
+        'the last retry is the one that never answers',
+        [
+          answersAfter(10, () => jsonResponse({}, 503)),
+          answersAfter(10, () => jsonResponse({}, 503)),
+          answersAfter(10, () => jsonResponse({}, 503)),
+          neverAnswers,
+        ],
+      ],
+    ])('sends a failing read at most five times when %s', async (_label, behaviors) => {
       const starts = serveInTurn(...behaviors);
       const { error, elapsedMs } = await settleUnderFakeTimers(getAssay());
       expectLeakFree(error);
-      expect(starts).toHaveLength(4);
+      expect(starts).toHaveLength(5);
       expect(elapsedMs).toBeLessThanOrEqual(45_250);
       expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each<[string, Upstream[]]>([
+      ['the first never answers', [neverAnswers]],
+      ['a retry never answers', [answersAfter(200, () => jsonResponse({}, 503)), neverAnswers]],
+    ])('outlasts a refusal that clears at 38 s when %s', async (_label, opening) => {
+      const refused = answersAfter(200, () => jsonResponse({}, 503));
+      const recovered = answersAfter(500, answered);
+      const startedAt = Date.now();
+      let sent = 0;
+      recordStarts((input, init) => {
+        const upstream = opening[sent] ?? (Date.now() - startedAt < 38_000 ? refused : recovered);
+        sent += 1;
+        return upstream(input, init);
+      });
+      const { value, error } = await settleUnderFakeTimers(getAssay());
+      expect(error).toBeUndefined();
+      expect(value?.items).toHaveLength(1);
     });
 
     it('settles at once on a definitive answer from either request', async () => {

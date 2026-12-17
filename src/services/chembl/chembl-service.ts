@@ -348,15 +348,17 @@ interface JsonFetchOptions {
 
 /** One {@link ChemblService.fetchJson} read, as its attempts share it. */
 interface JsonRead {
+  /** Attempts begun so far. */
+  attempts: number;
   deadline: CallDeadline;
-  /** Set once an attempt sends its second request, which takes every request the read has left. */
+  /** Set once an attempt sends its second request, which takes every retry the read has left. */
   doubled: boolean;
   isTransient: (error: unknown) => boolean;
+  /** How many attempts may follow the first. */
+  maxRetries: number;
   operation: string;
   reqCtx: RequestContext;
   request: JsonFetchOptions;
-  /** How many more requests the read may send, counted across its attempts. */
-  requestsLeft: number;
   url: string;
 }
 
@@ -889,9 +891,9 @@ export class ChemblService {
    *
    * {@link runAttempt} runs each attempt: one request, or two side by side once the
    * budget has no room for another full attempt, which `hedge: false` and
-   * `maxRetries: 0` both hold to one. However they are split, a read never sends more
-   * than `maxRetries` requests after its first. A `paced` request queues on the
-   * spill-page limiter, so a retry re-queues and the wait is charged to the budget;
+   * `maxRetries: 0` both hold to one. A read sends that second request once, on top of
+   * its first and `maxRetries` more. A `paced` request queues on the spill-page
+   * limiter, so a retry re-queues and the wait is charged to the budget;
    * `signal` replaces `ctx.signal` for a walk that can abandon its own requests;
    * `onAnswer` reports how long the request that answered took, so a walk can time a
    * page without its failed attempts; `structureQuery` marks a similarity or
@@ -923,13 +925,14 @@ export class ChemblService {
       !(request.structureQuery && isUnparseableStructure(error)) && defaultIsTransient(error);
     const maxRetries = request.maxRetries ?? MAX_RETRIES;
     const read: JsonRead = {
+      attempts: 0,
       deadline,
       doubled: false,
       isTransient,
+      maxRetries,
       operation,
       reqCtx,
       request,
-      requestsLeft: maxRetries + 1,
       url,
     };
     try {
@@ -960,10 +963,11 @@ export class ChemblService {
    * request runs on what the budget has left, and a second goes out beside it when
    * CHEMBL_REQUEST_TIMEOUT_MS passes unanswered: a slow read finishes on the first,
    * a hung one is answered by the second. The first may never settle, so the second
-   * takes the read's remaining retries: when it fails it is sent again after a
-   * backoff, still beside the first. The first answer settles the attempt, as does
-   * the first failure a retry would not change; a transient failure waits for the
-   * side still running. Settling cancels whatever is left.
+   * takes the read's remaining retries without using one up, and keeps the backoffs
+   * they would have had after a cut: an upstream that refuses for a while is still
+   * asked as late as it would have been. The first answer settles the attempt, as
+   * does the first failure a retry would not change; a transient failure waits for
+   * the side still running. Settling cancels whatever is left.
    *
    * Each request of a `paced` read takes its own page slot, and the second goes out
    * only into a free one. With none, the first is cut and the read retried as if the
@@ -971,13 +975,13 @@ export class ChemblService {
    * deadline, with each second request and every other call's page queued behind them.
    */
   private async runAttempt<T>(read: JsonRead, attemptSignal: AbortSignal): Promise<T> {
-    const { deadline, isTransient, operation, reqCtx, request } = read;
-    const hedge = (request.hedge ?? true) && request.maxRetries !== 0;
+    const { deadline, isTransient, maxRetries, operation, reqCtx, request } = read;
+    const hedge = (request.hedge ?? true) && maxRetries > 0;
     const settled = new AbortController();
     const attempt = AbortSignal.any([attemptSignal, settled.signal]);
     let secondRequest: ReturnType<typeof setTimeout> | undefined;
     let running = 0;
-    read.requestsLeft -= 1;
+    const earlierAttempts = read.attempts++;
     try {
       const answer = await new Promise<{ body: T; tookMs: number }>((resolve, reject) => {
         const race = (side: Promise<{ body: T; tookMs: number }>) => {
@@ -999,10 +1003,10 @@ export class ChemblService {
             withRetry(({ signal }) => ask(signal), {
               operation,
               context: reqCtx,
-              baseDelayMs: RETRY_BASE_DELAY_MS,
+              baseDelayMs: RETRY_BASE_DELAY_MS * 2 ** earlierAttempts,
               signal: attempt,
               deadlineMs: deadline.remainingMs,
-              maxRetries: read.requestsLeft - 1,
+              maxRetries: maxRetries - earlierAttempts,
               isTransient,
             }),
           );
@@ -1034,7 +1038,7 @@ export class ChemblService {
         };
         race(
           ask(attempt, () => {
-            if (read.requestsLeft > 0) secondRequest = setTimeout(startSecond, this.timeoutMs);
+            secondRequest = setTimeout(startSecond, this.timeoutMs);
           }),
         );
       });
