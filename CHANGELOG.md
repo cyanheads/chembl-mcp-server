@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-12-17
 
-An exact-structure miss in chembl_search_molecules now says what ChEMBL holds with the same connectivity, reads ChEMBL takes 30 to 45 s to answer now return their answer, and notices render in content[] as written.
+An exact-structure miss in chembl_search_molecules now says what ChEMBL holds with the same connectivity, a ChEMBL read slower than the 30 s request timeout can finish inside the call's 45 s budget, and notices render in content[] as written.
 
 ## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-16
 
