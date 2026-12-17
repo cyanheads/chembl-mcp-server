@@ -884,7 +884,8 @@ export class ChemblService {
    * its `retry_deadline_exceeded` cause kept for {@link isRetryBudgetStop}. A
    * `Retry-After` wait that would outlast the budget rethrows the attempt's own
    * error instead (e.g. `rate_limited`), since waiting out the window the upstream
-   * named is still the caller's move.
+   * named is still the caller's move, unless the attempt's other request is still
+   * running: the outcome of that one then stands.
    *
    * {@link runAttempt} runs each attempt: one request, or two side by side once the
    * budget has no room for another full attempt, which `hedge: false` and
