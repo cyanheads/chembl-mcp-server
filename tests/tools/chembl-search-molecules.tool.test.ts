@@ -4,7 +4,8 @@
  * queries routed to the by-resource lookup, the empty-result notice, truncation
  * enrichment at the limit boundary, cursor pagination, ChEMBL's search ceilings
  * (#42), an unparseable SMILES as invalid_structure (#43), an exact structure
- * search with no match as an empty page (#64), the limit clamp (#41),
+ * search with no match as an empty page (#64) whose notice explains the miss (#67),
+ * the limit clamp (#41),
  * each row's parent_chembl_id (#37), and the pure format() — null fields render as
  * "—"/(unnamed), the similarity line appears only on a search_type=similarity
  * result, SMILES render as code spans (#40), and upstream text renders inert (#44).
@@ -19,7 +20,7 @@ import { getServerConfig } from '@/config/server-config.js';
 import { chemblGetDrugInfo } from '@/mcp-server/tools/definitions/chembl-get-drug-info.tool.js';
 import { chemblSearchMolecules } from '@/mcp-server/tools/definitions/chembl-search-molecules.tool.js';
 import { initChemblService } from '@/services/chembl/chembl-service.js';
-import { SUBSTRUCTURE_UNPARSEABLE_BODY } from '../_chembl-error-bodies.js';
+import { NO_INCHI_KEY_BODY, SUBSTRUCTURE_UNPARSEABLE_BODY } from '../_chembl-error-bodies.js';
 import { codeSpans, markupNodes, parseMarkdown } from '../_commonmark.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1295,39 +1296,117 @@ describe('chembl_search_molecules — exact structure search and the cursor offs
 /**
  * ChEMBL answers an exact structure lookup with one empty 404 for a structure it
  * does not hold, a SMILES it cannot read, and a compound it holds written other
- * than its canonical SMILES (#64). The miss is an empty page whose notice claims
- * only what the 404 shows and points at the search that tells the causes apart.
+ * than its canonical SMILES (#64). The miss is an empty page, and its notice says
+ * which of those one `flexmatch` lookup found (#67), or that it could not tell.
  */
-describe('chembl_search_molecules — an exact structure search with no match (#64)', () => {
+describe('chembl_search_molecules — an exact structure search with no match (#64, #67)', () => {
   /** Aspirin (CHEMBL25), written other than ChEMBL's canonical CC(=O)Oc1ccccc1C(=O)O. */
   const ASPIRIN_REWRITTEN = 'OC(=O)c1ccccc1OC(C)=O';
-  const MISS_HEAD = `No compound in ChEMBL has the canonical SMILES "${ASPIRIN_REWRITTEN}"`;
-  const MISS_TAIL =
-    'An exact search matches ChEMBL\'s canonical SMILES, so a compound ChEMBL holds misses when written another way, and so does a SMILES ChEMBL cannot read. Run search_type "similarity" with similarity_threshold 100 to tell these apart: it finds the compound however it is written, beside any other compound sharing its fingerprint (compare each hit\'s canonical_smiles), and fails a SMILES ChEMBL cannot read as invalid_structure.';
+  const METFORMIN_HCL = 'CN(C)C(=N)NC(=N)N.Cl';
+  const missHead = (smiles: string) => `No compound in ChEMBL has the canonical SMILES "${smiles}"`;
+  const MATCH_TAIL =
+    'A match can be this compound in another notation, or differ from it in stereochemistry, isotopes, charge, or salt form: search an ID with search_type "name" and compare its canonical_smiles.';
 
-  it.each([
-    ['with no filter', {}, `${MISS_HEAD}. ${MISS_TAIL}`],
+  /** The exact route misses; the flexmatch lookup behind it gets `lookup`. */
+  function stubMiss(lookup: () => Response): URL[] {
+    const requests: URL[] = [];
+    fetchMock.mockImplementation((input: string | URL) => {
+      const url = new URL(String(input));
+      requests.push(url);
+      return Promise.resolve(
+        url.searchParams.has('molecule_structures__canonical_smiles__flexmatch')
+          ? lookup()
+          : new Response('', { status: 404, headers: { 'Content-Type': 'text/html' } }),
+      );
+    });
+    return requests;
+  }
+  const held = (ids: string[], total = ids.length) =>
+    jsonResponse({
+      molecules: ids.map((id) => ({ molecule_chembl_id: id })),
+      page_meta: { total_count: total },
+    });
+  const ASPIRIN_FAMILY = ['CHEMBL25', 'CHEMBL1697753', 'CHEMBL2296002'];
+
+  it.each<[string, string, Record<string, unknown>, () => Response, string]>([
     [
-      'under max_phase_min, never advising a retry without it',
+      'that ChEMBL holds in other forms',
+      ASPIRIN_REWRITTEN,
+      {},
+      () => held(ASPIRIN_FAMILY),
+      `${missHead(ASPIRIN_REWRITTEN)}. 3 compounds ChEMBL holds share its connectivity: CHEMBL25, CHEMBL1697753, CHEMBL2296002. ${MATCH_TAIL}`,
+    ],
+    [
+      'that one compound matches',
+      'O=c1cccc[nH]1',
+      {},
+      () => held(['CHEMBL662']),
+      `${missHead('O=c1cccc[nH]1')}. 1 compound ChEMBL holds shares its connectivity: CHEMBL662. ${MATCH_TAIL}`,
+    ],
+    [
+      'with more matches than the notice names',
+      ASPIRIN_REWRITTEN,
+      {},
+      () => held(ASPIRIN_FAMILY, 40),
+      `${missHead(ASPIRIN_REWRITTEN)}. 40 compounds ChEMBL holds share its connectivity, the first 3 being CHEMBL25, CHEMBL1697753, CHEMBL2296002. ${MATCH_TAIL}`,
+    ],
+    [
+      'under max_phase_min, which the matches never met',
+      ASPIRIN_REWRITTEN,
       { max_phase_min: 4 },
-      `${MISS_HEAD}, so max_phase_min=4 had nothing to filter. ${MISS_TAIL}`,
+      () => held(ASPIRIN_FAMILY),
+      `${missHead(ASPIRIN_REWRITTEN)}, so max_phase_min=4 had nothing to filter. 3 compounds ChEMBL holds share its connectivity: CHEMBL25, CHEMBL1697753, CHEMBL2296002. ${MATCH_TAIL} max_phase_min was not applied to these matches.`,
     ],
     [
       'on a cursor past the start',
+      ASPIRIN_REWRITTEN,
       { limit: 3, cursor: encodeCursor({ offset: 3, limit: 3 }) },
-      `${MISS_HEAD}. ${MISS_TAIL}`,
+      () => held(['CHEMBL25']),
+      `${missHead(ASPIRIN_REWRITTEN)}. 1 compound ChEMBL holds shares its connectivity: CHEMBL25. ${MATCH_TAIL}`,
+    ],
+    [
+      'that ChEMBL does not hold',
+      'CCCCCCCCCCCCCCCCCO',
+      { max_phase_min: 4 },
+      () => held([]),
+      `${missHead('CCCCCCCCCCCCCCCCCO')}, so max_phase_min=4 had nothing to filter. No compound ChEMBL records a structure for shares its connectivity either, so it is not held in another notation of the same tautomer. ChEMBL treats keto and enol tautomers as different structures, and finds a compound with no recorded structure only by name, so search the name before taking the compound as absent; for related compounds, run search_type "similarity" or "substructure".`,
+    ],
+    [
+      'of a salt',
+      METFORMIN_HCL,
+      {},
+      () => held([]),
+      `${missHead(METFORMIN_HCL)}. It has more than one component, and ChEMBL matches most salts and mixtures only through their parent compound, so it may still be held. Search the main component alone, without the counterion, to find the parent; a search_type "name" search on the parent's name then lists its salts.`,
+    ],
+    [
+      'of a structure with no InChIKey',
+      '*CC(=O)O',
+      {},
+      () =>
+        new Response(NO_INCHI_KEY_BODY('*CC(=O)O'), {
+          status: 400,
+          headers: { 'Content-Type': 'text/html' },
+        }),
+      `${missHead('*CC(=O)O')}. ChEMBL could not derive an InChIKey from it to check other notations: either ChEMBL cannot read the SMILES, or the structure has no InChIKey, as with a wildcard or R-group atom or a very large molecule. Check the SMILES for an unclosed ring or parenthesis or an atom over its valence; for a structure with an open position, run search_type "substructure" on its fixed part.`,
+    ],
+    [
+      'when the lookup fails',
+      ASPIRIN_REWRITTEN,
+      {},
+      () => jsonResponse({ error_message: 'boom' }, 503),
+      `${missHead(ASPIRIN_REWRITTEN)}. ChEMBL did not complete the check for other notations, so the compound may still be held under one, or the SMILES may be unreadable. Retry, or run search_type "similarity" with similarity_threshold 100: it finds a single-component compound in any notation of the same tautomer, beside any other compound sharing its fingerprint (compare each hit's canonical_smiles), can miss a salt or mixture, and fails a SMILES ChEMBL cannot read as invalid_structure.`,
     ],
   ])(
-    'answers a miss %s with an empty page and the notice on both surfaces',
-    async (_label, extra, notice) => {
-      const requests = stubStructureUpstream({});
+    'explains a miss %s with an empty page and the notice on both surfaces',
+    async (_label, structure, extra, lookup, notice) => {
+      const requests = stubMiss(lookup);
       const result = await runToolContract(
         chemblSearchMolecules,
-        { search_type: 'exact', structure: ASPIRIN_REWRITTEN, ...extra },
+        { search_type: 'exact', structure, ...extra },
         { context: { tenantId: 'default' } },
       );
       expect(result.isError).toBeFalsy();
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(2);
       expect(result.structuredContent).toMatchObject({
         molecules: [],
         totalCount: 0,
@@ -1336,12 +1415,10 @@ describe('chembl_search_molecules — an exact structure search with no match (#
         notice,
       });
       expect(result.structuredContent).not.toHaveProperty('nextCursor');
-      const lines = result.content
-        .map((b) => (b.type === 'text' ? b.text : ''))
-        .join('\n')
-        .split('\n');
-      expect(lines).toContain('No matching compounds.');
-      expect(lines).toContain(`> ${notice}`);
+      const { text } = parseMarkdown(
+        result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n\n'),
+      );
+      expect(text.split('\n')).toEqual(expect.arrayContaining(['No matching compounds.', notice]));
     },
   );
 
@@ -1352,6 +1429,7 @@ describe('chembl_search_molecules — an exact structure search with no match (#
   it("describes exact as matching ChEMBL's canonical SMILES", () => {
     const describe = chemblSearchMolecules.input.shape.search_type.description ?? '';
     expect(describe).toContain("exact = matches ChEMBL's canonical SMILES");
+    expect(describe).toContain('the notice says');
   });
 });
 

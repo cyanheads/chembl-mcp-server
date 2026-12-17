@@ -17,7 +17,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { count } from '@/mcp-server/count-noun.js';
 import { moleculeRefInput } from '@/mcp-server/input-normalization.js';
-import { mdInline, mdLineStart } from '@/mcp-server/markdown-text.js';
+import { mdInline, mdLineStart, mdNotice } from '@/mcp-server/markdown-text.js';
 import {
   DRUG_INFO_SECTIONS,
   type DrugInfoSection,
@@ -526,6 +526,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       ),
   },
 
+  enrichmentTrailer: { notice: { render: mdNotice } },
   errors: [
     {
       reason: 'not_found',

@@ -7,13 +7,16 @@
  *
  * The escape is lossless: a CommonMark parse of the escaped value yields the
  * value exactly, so `content[]` and `structuredContent` agree on every character.
- * It is applied in `format()` only, never to the value itself, so
- * `structuredContent` keeps ChEMBL's text as recorded.
+ * It is applied where a tool renders Markdown — `format()` and the
+ * `enrichmentTrailer` — never to the value itself, so `structuredContent` keeps
+ * ChEMBL's text as recorded.
  *
- * Two entry points, because one class of construct depends on where the value
- * sits rather than on what it contains: {@link mdInline} for a value inside a
- * line, {@link mdLineStart} for one that begins a line — at column zero or right
- * after a list marker — where a leading `#`, `>`, `-`, or `1.` opens a block.
+ * Two escapes, because one class of construct depends on where the value sits
+ * rather than on what it contains: {@link mdInline} for a value inside a line,
+ * {@link mdLineStart} for one that begins a line — at column zero or right after a
+ * list marker — where a leading `#`, `>`, `-`, or `1.` opens a block.
+ * {@link mdNotice} builds on the second for a tool's `notice`, which quotes the
+ * caller's input.
  * @module mcp-server/markdown-text
  */
 
@@ -127,4 +130,29 @@ export function mdLineStart(value: string): string {
     BLOCK_OPENER,
     (opener) => `${opener.slice(0, -1)}\\${opener.slice(-1)}`,
   );
+}
+
+/**
+ * A tool's `notice` as the one-line block quote the framework renders it as, with
+ * the text escaped, which the framework leaves to the tool. The whole notice is
+ * escaped rather than each value in it, so no call site can miss one.
+ *
+ * Emphasis and code spans need two runs of their marker in the paragraph, so a
+ * single run of `*`, `_`, or a backtick stays as written and pastes as is from the
+ * raw text: the `COUNT(*)` of a SQL example, a canvas ID that begins with `_`. A run
+ * at the start stays escaped, since a lone `*` there opens a list.
+ */
+export function mdNotice(notice: string): string {
+  let line = mdLineStart(notice);
+  for (const marker of ['*', '_', '`']) {
+    const escaped = `\\${marker}`;
+    const start = line.indexOf(escaped);
+    if (start <= 0) continue;
+    const end = line.lastIndexOf(escaped) + escaped.length;
+    const run = line.slice(start, end);
+    if (run.replaceAll(escaped, '') === '') {
+      line = line.slice(0, start) + run.replaceAll(escaped, marker) + line.slice(end);
+    }
+  }
+  return `> ${line}`;
 }

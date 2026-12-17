@@ -4,13 +4,15 @@
  * one — inside a line, at the start of a paragraph line, and right after a list
  * marker — and the escape leaves the identifiers, units, and prose that need none
  * exactly as written. Expected text is always the source string spliced into the
- * server's line, never the escaper's own output. Ends with the scaling suite for
- * the two patterns, which run over upstream text of any length.
+ * server's line, never the escaper's own output. `mdNotice` is held to the same
+ * round trip, and to leaving a marker that pairs with nothing unescaped (#69). Ends
+ * with the scaling suite for the two patterns, which run over upstream text of any
+ * length.
  * @module tests/mcp-server/markdown-text.test
  */
 
 import { describe, expect, it } from 'vitest';
-import { mdInline, mdLineStart } from '@/mcp-server/markdown-text.js';
+import { mdInline, mdLineStart, mdNotice } from '@/mcp-server/markdown-text.js';
 import { markupNodes, parseMarkdown } from '../_commonmark.js';
 
 /**
@@ -155,6 +157,72 @@ describe('mdInline and mdLineStart round trips', () => {
           mismatches.push(`${position.name}: ${JSON.stringify(value)}`);
         }
       }
+    }
+    expect(mismatches).toEqual([]);
+  });
+});
+
+/**
+ * A notice is a whole paragraph of its own, quoted (#69): the reader must see the
+ * one block quote and the text in it, nothing else.
+ */
+describe('mdNotice', () => {
+  const quoted = (notice: string) => {
+    const { text, nodes } = parseMarkdown(mdNotice(notice));
+    return { text, markup: markupNodes(nodes) };
+  };
+
+  it.each([...HOSTILE, ...BLOCK_STARTS])(
+    'reads a notice of %s back as its text',
+    (_name, value) => {
+      for (const notice of [value, `No compound matched query "${value}": check the spelling.`]) {
+        expect(quoted(notice)).toEqual({ text: notice, markup: ['block_quote'] });
+      }
+    },
+  );
+
+  it.each([
+    ['a SQL example', 'e.g. SELECT standard_type, COUNT(*) FROM bioactivities_null_potency.'],
+    [
+      'a canvas ID that begins with an underscore',
+      'staged on canvas _bcDEF12-x. List its columns.',
+    ],
+    ['a canvas ID that ends with one', 'staged on canvas abcDEF12x_. List its columns.'],
+    ['a canvas ID with a doubled underscore', 'staged on canvas ZijS__uDEF. List its columns.'],
+    ['a lone backtick', "matched 5` as ChEMBL's text"],
+    ['one marker of each kind', 'COUNT(*) on _bcDEF12-x with a ` in it'],
+  ])('leaves %s as written, since a single run pairs with nothing', (_name, notice) => {
+    expect(mdNotice(notice)).toBe(`> ${notice}`);
+    expect(quoted(notice)).toEqual({ text: notice, markup: ['block_quote'] });
+  });
+
+  it('escapes a marker as soon as a second run could pair with it', () => {
+    expect(mdNotice('COUNT(*) and COUNT(*)')).toBe(String.raw`> COUNT(\*) and COUNT(\*)`);
+    expect(mdNotice('on _a and b_')).toBe(String.raw`> on \_a and b\_`);
+  });
+
+  it('keeps the escape on a lone marker that would open a list', () => {
+    expect(quoted('* not an item')).toEqual({ text: '* not an item', markup: ['block_quote'] });
+    expect(parseMarkdown(mdNotice('* not an item')).nodes.has('item')).toBe(false);
+  });
+
+  it('round-trips seeded random markup-dense notices', () => {
+    const alphabet = [...'ab1 *_`\\[]()<>&#;!-+=~.:/é\n', 'amp', '](', '<a'];
+    let seed = 20_261_217;
+    const next = () => {
+      seed = (seed * 1_103_515_245 + 12_345) & 0x7f_ff_ff_ff;
+      return seed / 0x7f_ff_ff_ff;
+    };
+    const mismatches: string[] = [];
+    for (let i = 0; i < 8000; i++) {
+      let value = '';
+      const length = 1 + Math.floor(next() * 14);
+      for (let j = 0; j < length; j++) value += alphabet[Math.floor(next() * alphabet.length)];
+      value = value.trim();
+      if (!value) continue;
+      const { text, nodes } = parseMarkdown(mdNotice(value));
+      const kinds = [...nodes].filter((n) => !['document', 'text', 'paragraph'].includes(n));
+      if (text !== value || kinds.join() !== 'block_quote') mismatches.push(JSON.stringify(value));
     }
     expect(mismatches).toEqual([]);
   });

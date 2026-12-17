@@ -596,6 +596,7 @@ describe('ChemblService.structureSearch — maxPhaseMin (#50)', () => {
   /**
    * A 404 on the exact route is a miss (#64): nothing came back for max_phase_min
    * to filter, so the page is marked to read apart from the filtered-out hit above.
+   * The lookup that explains the miss (#67) gets the 404 too, and changes nothing.
    */
   it.each([
     ['under max_phase_min', { maxPhaseMin: 4 }],
@@ -614,9 +615,9 @@ describe('ChemblService.structureSearch — maxPhaseMin (#50)', () => {
       items: [],
       totalCount: 0,
       totalCountCapped: false,
-      exactStructureMiss: true,
+      exactStructureMiss: { kind: 'unresolved' },
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   /** A substructure route that answers the filtered page and the unfiltered count separately. */
@@ -1088,16 +1089,28 @@ describe('ChemblService.spillActivities — the concurrent spill walk (#16)', ()
       corpus?: Omit<ActivityCorpusOptions, 'rows' | 'traffic'>;
       deadline?: CallDeadline;
       maxRows?: number;
+      requestTimeoutMs?: number;
       rows?: ActivityCorpusOptions['rows'];
+      /** Offsets whose first request never answers; a later request for the same page does. */
+      stallOnceAt?: readonly number[];
       stopAfter?: number;
     } = {},
   ) {
     const traffic = corpusTraffic();
-    fetchMock.mockImplementation(
-      activityCorpus({ rows: opts.rows ?? ROWS, traffic, ...opts.corpus }),
-    );
+    const rows = opts.rows ?? ROWS;
+    const answering = activityCorpus({ rows, traffic, ...opts.corpus });
+    const stalling = activityCorpus({ rows, traffic, stallAt: opts.stallOnceAt ?? [] });
+    const sent = new Set<string>();
+    fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+      const isFirst = !sent.has(input);
+      sent.add(input);
+      const offset = Number(new URL(input).searchParams.get('offset'));
+      const stalls = isFirst && opts.stallOnceAt?.includes(offset);
+      return (stalls ? stalling : answering)(input, init);
+    });
     const svc = new ChemblService({
       ...config,
+      requestTimeoutMs: opts.requestTimeoutMs ?? config.requestTimeoutMs,
       maxPageSize: 4,
       maxConcurrentPages: opts.concurrency ?? 2,
     });
@@ -1423,6 +1436,115 @@ describe('ChemblService.spillActivities — the concurrent spill walk (#16)', ()
     expect(deadlineHit).toBe(true);
     expect(leftAtDeadlineMs).toBeGreaterThan(0);
     expect(leftAtDeadlineMs).toBeLessThan(1_000);
+  });
+
+  /**
+   * A first page that times out fails the whole call, since nothing was fetched
+   * (#70). At the default 30 s timeout and 45 s budget it runs on past 30 s, with a
+   * second request beside it on its own page slot.
+   */
+  it('stages a first page ChEMBL takes 31 s over instead of failing the call', async () => {
+    vi.useFakeTimers();
+    const walked = spill({
+      requestTimeoutMs: 30_000,
+      corpus: { latencyMs: (offset) => (offset === 0 ? 31_000 : 1_000) },
+    });
+    await vi.advanceTimersByTimeAsync(46_000);
+    const { ids, deadlineHit, offsets, traffic } = await walked;
+    expect(ids).toEqual(idsOf(ROWS.slice(0, 4)));
+    // The 14 s left would not hold another page as slow, so the walk ends there.
+    expect(deadlineHit).toBe(true);
+    expect(offsets).toEqual([0, 0]);
+    expect(traffic).toMatchObject({ aborted: 1, inFlight: 0, maxInFlight: 2 });
+  });
+
+  it('times a page by the request that answered it when the first one hung', async () => {
+    vi.useFakeTimers();
+    const walked = spill({
+      requestTimeoutMs: 30_000,
+      stallOnceAt: [0],
+      corpus: { latencyMs: 1_000 },
+    });
+    await vi.advanceTimersByTimeAsync(46_000);
+    const { ids, deadlineHit, offsets } = await walked;
+    // The second request took 1 s, so the 14 s left hold the rest of the view.
+    expect(ids).toEqual(idsOf(ROWS));
+    expect(deadlineHit).toBe(false);
+    expect(offsets).toEqual([0, 0, 4, 8, 12, 16, 20]);
+  });
+
+  it('cuts a hung first page and asks again when no page slot is free for a second request', async () => {
+    vi.useFakeTimers();
+    const walked = spill({
+      concurrency: 1,
+      requestTimeoutMs: 30_000,
+      stallOnceAt: [0],
+      corpus: { latencyMs: 1_000 },
+    });
+    await vi.advanceTimersByTimeAsync(46_000);
+    const { ids, deadlineHit, offsets, traffic } = await walked;
+    expect(ids).toEqual(idsOf(ROWS));
+    expect(deadlineHit).toBe(false);
+    expect(offsets).toEqual([0, 0, 4, 8, 12, 16, 20]);
+    expect(traffic).toMatchObject({ aborted: 1, inFlight: 0, maxInFlight: 1 });
+  });
+
+  it('gives the slot of a hung first page to the spill waiting for it', async () => {
+    vi.useFakeTimers();
+    const traffic = corpusTraffic();
+    const answering = activityCorpus({ rows: ROWS, traffic, latencyMs: 1_000 });
+    const hanging = activityCorpus({ rows: ROWS, traffic, stallAt: [0] });
+    fetchMock.mockImplementation((input: string, init?: RequestInit) =>
+      (input.includes('CHEMBL240') ? hanging : answering)(input, init),
+    );
+    const svc = new ChemblService({
+      ...config,
+      requestTimeoutMs: 30_000,
+      maxPageSize: 4,
+      maxConcurrentPages: 1,
+    });
+    const drain = async (targetChemblId: string) => {
+      const ids: number[] = [];
+      for await (const row of svc.spillActivities(
+        { targetChemblId },
+        createMockContext({ tenantId: 'default' }),
+        {
+          deadline: new CallDeadline(45_000),
+          maxRows: 50_000,
+          onTotal: () => {},
+          onDeadline: () => {},
+        },
+      )) {
+        ids.push(row.activity_id);
+      }
+      return ids;
+    };
+    const hung = drain('CHEMBL240').catch((error: unknown) => error);
+    const waiting = drain('CHEMBL203').catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(46_000);
+    // Its 31 s with the queueing is what the budget left would have to hold again, so it keeps one page.
+    expect(await waiting).toEqual(idsOf(ROWS.slice(0, 4)));
+    expect(await hung).toMatchObject({ data: { reason: 'upstream_timeout' } });
+    expect(traffic.maxInFlight).toBe(1);
+  });
+
+  it('cuts a later page at its timeout and sends one request at a time for it', async () => {
+    vi.useFakeTimers();
+    const walked = spill({
+      requestTimeoutMs: 30_000,
+      corpus: { latencyMs: (offset) => (offset === 8 ? 60_000 : 1_000) },
+    });
+    await vi.advanceTimersByTimeAsync(31_500);
+    // 8 went out at 1 s and frees its slot at 31 s.
+    const sentFor8 = () =>
+      viewRequests(fetchMock.mock.calls).filter((p) => p.get('offset') === '8').length;
+    expect(sentFor8()).toBe(1);
+    await vi.advanceTimersByTimeAsync(14_500);
+    const { ids, deadlineHit, traffic } = await walked;
+    expect(sentFor8()).toBe(2);
+    expect(ids).toEqual(idsOf(ROWS.slice(0, 8)));
+    expect(deadlineHit).toBe(true);
+    expect(traffic.maxInFlight).toBeLessThanOrEqual(2);
   });
 
   it.each([

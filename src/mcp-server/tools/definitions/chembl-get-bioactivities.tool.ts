@@ -41,7 +41,7 @@ import {
   optionalChemblIdInput,
   optionalMoleculeRefInput,
 } from '@/mcp-server/input-normalization.js';
-import { mdInline, mdLineStart } from '@/mcp-server/markdown-text.js';
+import { mdInline, mdLineStart, mdNotice } from '@/mcp-server/markdown-text.js';
 import { getCanvas } from '@/services/canvas-accessor.js';
 import {
   CALL_DEADLINE_MS,
@@ -757,8 +757,9 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
   enrichmentTrailer: {
     appliedFilters: {
       render: (f) =>
-        `### Filters\n- Scope: ${f.scope}\n- standard_type: ${f.standard_type ?? '—'} | pchembl_value_min: ${f.pchembl_value_min ?? '—'} | assay_type: ${f.assay_type ?? '—'} | organism: ${f.organism ?? '—'} | variant: ${f.variant ?? '—'}`,
+        `### Filters\n- Scope: ${mdInline(f.scope)}\n- standard_type: ${mdInline(f.standard_type ?? '—')} | pchembl_value_min: ${f.pchembl_value_min ?? '—'} | assay_type: ${mdInline(f.assay_type ?? '—')} | organism: ${mdInline(f.organism ?? '—')} | variant: ${mdInline(f.variant ?? '—')}`,
     },
+    notice: { render: mdNotice },
   },
   errors: [
     {

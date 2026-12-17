@@ -15,8 +15,9 @@
  * as a digit string (#54), getTarget normalization, empty-page handling, the
  * 404 rule on the molecule, target, and activity list routes (#64: an
  * exact-structure miss is an empty page marked as one, a list route's 404 an
- * outage, logged as one where a list read degrades instead of failing), and the
- * one upstream time budget every request of a call draws on.
+ * outage, logged as one where a list read degrades instead of failing), the
+ * lookup that explains an exact-structure miss (#67), and the one upstream time
+ * budget every request of a call draws on.
  * @module tests/services/chembl-service-fetch
  */
 
@@ -35,6 +36,7 @@ import {
   sanitizeUpstreamError,
 } from '@/services/chembl/chembl-service.js';
 import {
+  NO_INCHI_KEY_BODY,
   OVERLOAD_HTML_BODY,
   SIMILARITY_UNPARSEABLE_BODY,
   SUBSTRUCTURE_UNPARSEABLE_BODY,
@@ -648,6 +650,18 @@ describe('ChemblService — retry classification through fetchJson', () => {
   });
 });
 
+/** Answer with `respond()` after `delayMs`, or reject with the signal's reason if aborted first, as real `fetch` does. */
+const answersAfter =
+  (delayMs: number, respond: () => Response) =>
+  (_input: string, init?: RequestInit): Promise<Response> =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(respond()), delayMs);
+      init?.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(init.signal?.reason);
+      });
+    });
+
 /**
  * An upstream that accepts the request and never answers. Like real `fetch`, the
  * request settles only when its signal aborts, rejecting with the signal's reason.
@@ -903,6 +917,224 @@ describe('ChemblService — one upstream time budget per call (#33)', () => {
     });
   });
 
+  /**
+   * At the defaults the 45 s budget holds one full 30 s attempt and part of a
+   * second. A read ChEMBL answers in 31 s was cut at 30 s and sent again with under
+   * 15 s left, so it could never land (#70). The attempt now keeps its request for
+   * what the budget has left and sends a second beside it at 30 s.
+   */
+  describe('a read slower than one attempt timeout (#70)', () => {
+    const ASSAY = { assay_chembl_id: 'CHEMBL674637', confidence_score: '9' };
+    const answered = () => jsonResponse({ assays: [ASSAY], page_meta: { total_count: 1 } });
+    const getAssay = (context = ctx()) => service().getAssays(['CHEMBL674637'], context);
+
+    type Upstream = (input: string, init?: RequestInit) => Promise<Response>;
+
+    /** Serve the nth request with the nth behavior, the last one repeating. */
+    function serveInTurn(...behaviors: [Upstream, ...Upstream[]]) {
+      let sent = 0;
+      return recordStarts((input, init) => {
+        const behavior = behaviors[Math.min(sent, behaviors.length - 1)] as Upstream;
+        sent += 1;
+        return behavior(input, init);
+      });
+    }
+
+    /** Whether each request's signal has aborted, in the order sent. */
+    const aborted = () =>
+      fetchMock.mock.calls.map(([, init]) => (init as RequestInit).signal?.aborted);
+
+    it.each([31_000, 44_000])('returns the answer of a read that takes %i ms', async (delayMs) => {
+      const starts = serveInTurn(answersAfter(delayMs, answered));
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+      expect(error).toBeUndefined();
+      expect(value?.items).toEqual([
+        expect.objectContaining({ assay_chembl_id: 'CHEMBL674637', confidence_score: 9 }),
+      ]);
+      expect(elapsedMs).toBeGreaterThanOrEqual(delayMs);
+      expect(elapsedMs).toBeLessThanOrEqual(delayMs + 250);
+      expect(starts).toEqual([0, 30_000]);
+      // The second request is cancelled once the first has answered.
+      expect(aborted()[1]).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('sends no second request when the first answers inside the attempt timeout', async () => {
+      const starts = serveInTurn(answersAfter(29_000, answered));
+      const { value } = await settleUnderFakeTimers(getAssay());
+      expect(value?.items).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(starts).toEqual([0]);
+    });
+
+    it('returns the second request when the first never answers, cancelling the first', async () => {
+      const starts = serveInTurn(neverAnswers, answersAfter(1_000, answered));
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+      expect(error).toBeUndefined();
+      expect(value?.items).toHaveLength(1);
+      expect(starts).toHaveLength(2);
+      expect(elapsedMs).toBeLessThan(34_000);
+      expect(aborted()[0]).toBe(true);
+    });
+
+    it.each<[string, [Upstream, Upstream], number]>([
+      [
+        'the second fails while the first is still running',
+        [answersAfter(36_000, answered), answersAfter(200, () => jsonResponse({}, 503))],
+        36_000,
+      ],
+      [
+        'the first fails while the second is still running',
+        [answersAfter(33_000, () => jsonResponse({}, 504)), answersAfter(8_000, answered)],
+        38_000,
+      ],
+    ])('waits for the other request when %s', async (_label, behaviors, answeredAtMs) => {
+      const starts = serveInTurn(...behaviors);
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+      expect(error).toBeUndefined();
+      expect(value?.items).toHaveLength(1);
+      // A failed second is sent again meanwhile, so only the first two starts are fixed.
+      expect(starts.slice(0, 2)).toEqual([0, 30_000]);
+      expect(elapsedMs).toBeLessThanOrEqual(answeredAtMs + 250);
+    });
+
+    it.each<[string, Upstream, () => Response, number]>([
+      ['never answers', neverAnswers, () => jsonResponse({}, 503), 1_500],
+      [
+        'never answers, the wait ChEMBL named honored',
+        neverAnswers,
+        () => new Response('', { status: 429, headers: { 'Retry-After': '4' } }),
+        4_000,
+      ],
+      [
+        'has failed by then too',
+        answersAfter(30_500, () => jsonResponse({}, 503)),
+        () => jsonResponse({}, 503),
+        1_500,
+      ],
+    ])(
+      'sends a failed second request again when the first %s',
+      async (_label, first, refusal, backoffMs) => {
+        const starts = serveInTurn(
+          first,
+          answersAfter(1_000, refusal),
+          answersAfter(500, answered),
+        );
+        const { value, error } = await settleUnderFakeTimers(getAssay());
+        expect(error).toBeUndefined();
+        expect(value?.items).toHaveLength(1);
+        expect(starts).toHaveLength(3);
+        // The second fails at 31 s; an exponential backoff is give or take a quarter.
+        expect(starts[2]).toBeGreaterThanOrEqual(31_000 + backoffMs * 0.75);
+        expect(starts[2]).toBeLessThanOrEqual(31_000 + backoffMs * 1.25 + 50);
+      },
+    );
+
+    it.each<[string, [Upstream, ...Upstream[]]]>([
+      ['the first never answers', [neverAnswers, answersAfter(200, () => jsonResponse({}, 503))]],
+      [
+        'the first fails after the second went out',
+        [
+          answersAfter(32_000, () => jsonResponse({}, 503)),
+          answersAfter(200, () => jsonResponse({}, 503)),
+        ],
+      ],
+      [
+        'a retry is the one that never answers',
+        [
+          answersAfter(200, () => jsonResponse({}, 503)),
+          neverAnswers,
+          answersAfter(200, () => jsonResponse({}, 503)),
+        ],
+      ],
+    ])('sends a failing read at most four times when %s', async (_label, behaviors) => {
+      const starts = serveInTurn(...behaviors);
+      const { error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+      expectLeakFree(error);
+      expect(starts).toHaveLength(4);
+      expect(elapsedMs).toBeLessThanOrEqual(45_250);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('settles at once on a definitive answer from either request', async () => {
+      serveInTurn(
+        neverAnswers,
+        answersAfter(500, () => jsonResponse({}, 404)),
+      );
+      const { error, elapsedMs } = await settleUnderFakeTimers(
+        service().getTarget('CHEMBL203', ctx()),
+      );
+      expectLeakFree(error);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'not_found' },
+      });
+      expect(elapsedMs).toBeLessThan(33_000);
+      expect(aborted()).toEqual([true, expect.any(Boolean)]);
+    });
+
+    it('cancels both requests on a caller abort and surfaces the abort', async () => {
+      const starts = serveInTurn(neverAnswers);
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), 35_000);
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(
+        getAssay(createMockContext({ tenantId: 'default', signal: controller.signal })),
+      );
+      expect(value).toBeUndefined();
+      expect(error).toMatchObject({ name: 'AbortError' });
+      expect(error).not.toBeInstanceOf(McpError);
+      expect(starts).toHaveLength(2);
+      expect(aborted()).toEqual([true, true]);
+      expect(elapsedMs).toBeLessThanOrEqual(35_250);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('cuts an attempt at its timeout while the budget holds another full one after it', async () => {
+      const starts = serveInTurn(neverAnswers, answersAfter(100, answered));
+      const { value } = await settleUnderFakeTimers(
+        new ChemblService({ ...config, requestTimeoutMs: 10_000 }).getAssays(
+          ['CHEMBL674637'],
+          ctx(),
+        ),
+      );
+      expect(value?.items).toHaveLength(1);
+      // The first attempt ends at 10 s, and its retry waits out the 1.5 s backoff.
+      expect(starts).toHaveLength(2);
+      expect(starts[1]).toBeGreaterThanOrEqual(11_000);
+      expect(starts[1]).toBeLessThan(12_000);
+    });
+
+    it('never doubles a single-attempt lookup', async () => {
+      // The lookup's own 5 s budget would hold a second request past a 3 s timeout.
+      const starts = serveInTurn(neverAnswers);
+      const { value, elapsedMs } = await settleUnderFakeTimers(
+        new ChemblService({ ...config, requestTimeoutMs: 3_000 }).findStandardTypeSpelling(
+          { targetChemblId: 'CHEMBL203', standardType: 'ic50' },
+          ctx(),
+        ),
+      );
+      expect(value).toBeNull();
+      expect(starts).toEqual([0]);
+      expect(elapsedMs).toBeLessThanOrEqual(3_250);
+    });
+
+    it("completes getDrugInfo's indications when ChEMBL takes 36 s over them", async () => {
+      const family = drugFamilyUpstream(IMATINIB);
+      recordStarts((input, init) =>
+        input.includes('/drug_indication.json')
+          ? answersAfter(36_000, () => family(input) as unknown as Response)(input, init)
+          : Promise.resolve(family(input)),
+      );
+      const { value } = await settleUnderFakeTimers(service().getDrugInfo('CHEMBL941', ctx()));
+      expect(value).toMatchObject({
+        mechanisms_status: 'complete',
+        indications_status: 'complete',
+        indications_failure: null,
+      });
+      expect(value?.indications.length).toBeGreaterThan(0);
+    });
+  });
+
   it('still retries a fast 5xx inside the budget and returns the answer unchanged', async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ error_message: 'boom' }, 500))
@@ -1126,26 +1358,226 @@ describe('ChemblService — a query SMILES ChEMBL cannot parse (#43)', () => {
       data: { reason: 'invalid_query' },
     });
   });
+});
 
-  /**
-   * ChEMBL answers an exact lookup with the same empty `text/html` 404 for a
-   * structure it does not hold, a SMILES it cannot read, and a held compound
-   * written other than its canonical SMILES (#64): a miss, marked so the tool can
-   * tell it from a hit max_phase_min filtered out.
-   */
-  it('answers a 404 on an exact-structure lookup with an empty page marked as a miss, one attempt', async () => {
-    fetchMock.mockResolvedValue(
-      new Response('', { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
+/**
+ * ChEMBL answers an exact lookup with the same empty `text/html` 404 for a
+ * structure it does not hold, a SMILES it cannot read, and a held compound
+ * written other than its canonical SMILES (#64). One `flexmatch` request on the
+ * molecule list tells them apart (#67). The miss is already answered, so that
+ * request never fails the call: what it could not establish reads `unresolved`.
+ */
+describe('ChemblService — an exact-structure miss (#67)', () => {
+  const ASPIRIN_REWRITTEN = 'OC(=O)c1ccccc1OC(C)=O';
+  const METFORMIN_HCL = 'CN(C)C(=N)NC(=N)N.Cl';
+  const FLEXMATCH = 'molecule_structures__canonical_smiles__flexmatch';
+
+  const html = (body: string, status: number) =>
+    new Response(body, { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  const miss = () => html('', 404);
+  const held = (ids: string[], total = ids.length) =>
+    jsonResponse({
+      molecules: ids.map((id) => ({ molecule_chembl_id: id })),
+      page_meta: { total_count: total },
+    });
+
+  const exact = (structure = ASPIRIN_REWRITTEN, context = ctx(), deadline?: CallDeadline) =>
+    new ChemblService({ ...config, requestTimeoutMs: 30_000 }).structureSearch(
+      { structure, searchType: 'exact', similarityThreshold: 70, limit: 25 },
+      context,
+      deadline,
     );
-    const { value, error } = await settleUnderFakeTimers(structureSearch('exact'));
-    expect(error).toBeUndefined();
+
+  /** The exact route misses after `missAfterMs`; the flexmatch request gets `lookup`. */
+  function upstream(
+    lookup: (url: URL, init?: RequestInit) => Promise<Response>,
+    missAfterMs = 0,
+  ): URL[] {
+    const requests: URL[] = [];
+    fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      requests.push(url);
+      return url.searchParams.has(FLEXMATCH)
+        ? lookup(url, init)
+        : answersAfter(missAfterMs, miss)(input, init);
+    });
+    return requests;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([ASPIRIN_REWRITTEN, 'C#CC[N+](C)(C)C', '[Na+].[Cl-]', 'C/C=C\\C&x=1'])(
+    'asks the molecule list for %s by flexmatch, the SMILES intact, for IDs alone',
+    async (structure) => {
+      const requests = upstream(() => Promise.resolve(held(['CHEMBL25'])));
+      await settleUnderFakeTimers(exact(structure));
+      expect(requests).toHaveLength(2);
+      const lookup = requests[1] as URL;
+      expect(lookup.pathname).toBe('/chembl/api/data/molecule.json');
+      expect(lookup.searchParams.getAll(FLEXMATCH)).toEqual([structure]);
+      expect(lookup.searchParams.get('only')).toBe('molecule_chembl_id');
+      expect(lookup.searchParams.has('max_phase__gte')).toBe(false);
+    },
+  );
+
+  it('sends no lookup on an exact hit', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ molecule_chembl_id: 'CHEMBL25' }));
+    const { value } = await settleUnderFakeTimers(exact('CC(=O)Oc1ccccc1C(=O)O'));
+    expect(value?.items.map((m) => m.molecule_chembl_id)).toEqual(['CHEMBL25']);
+    expect(value).not.toHaveProperty('exactStructureMiss');
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [
+      'rows as the compounds sharing its connectivity',
+      ASPIRIN_REWRITTEN,
+      () => held(['CHEMBL25', 'CHEMBL1697753', 'CHEMBL2296002']),
+      {
+        kind: 'same_connectivity',
+        moleculeIds: ['CHEMBL25', 'CHEMBL1697753', 'CHEMBL2296002'],
+        total: 3,
+      },
+    ],
+    [
+      'a page of rows with the whole total',
+      ASPIRIN_REWRITTEN,
+      () => held(['CHEMBL25', 'CHEMBL1697753'], 40),
+      { kind: 'same_connectivity', moleculeIds: ['CHEMBL25', 'CHEMBL1697753'], total: 40 },
+    ],
+    [
+      'rows for a SMILES of several components',
+      '[Na+].[Cl-]',
+      () => held(['CHEMBL1200574', 'CHEMBL2103896']),
+      {
+        kind: 'same_connectivity',
+        moleculeIds: ['CHEMBL1200574', 'CHEMBL2103896'],
+        total: 2,
+      },
+    ],
+    ['no rows as not held', 'CCCCCCCCCCCCCCO', () => held([]), { kind: 'not_held' }],
+    [
+      'no rows for a SMILES of several components as open',
+      METFORMIN_HCL,
+      () => held([]),
+      { kind: 'multi_component' },
+    ],
+    [
+      'the InChIKey failure, which an unreadable SMILES and a wildcard atom share',
+      '*CC(=O)O',
+      () => html(NO_INCHI_KEY_BODY('*CC(=O)O'), 400),
+      { kind: 'no_inchi_key' },
+    ],
+    [
+      'the InChIKey failure echoing a SMILES longer than the captured body',
+      'C'.repeat(1_100),
+      () => html(NO_INCHI_KEY_BODY('C'.repeat(1_100)), 400),
+      { kind: 'no_inchi_key' },
+    ],
+  ])('reads %s', async (_label, structure, answer, exactStructureMiss) => {
+    const requests = upstream(() => Promise.resolve(answer()));
+    const { value, error } = await settleUnderFakeTimers(exact(structure));
+    expect(error).toBeUndefined();
     expect(value).toEqual({
       items: [],
       totalCount: 0,
       totalCountCapped: false,
-      exactStructureMiss: true,
+      exactStructureMiss,
     });
+    expect(requests).toHaveLength(2);
+  });
+
+  it.each<[string, () => Promise<Response>]>([
+    ['another HTTP 400', () => Promise.resolve(html('Invalid filtering expression.', 400))],
+    [
+      'the InChIKey text under HTTP 500',
+      () => Promise.resolve(html(NO_INCHI_KEY_BODY('CCO'), 500)),
+    ],
+    ['HTTP 403', () => Promise.resolve(html('', 403))],
+    ['HTTP 404', () => Promise.resolve(miss())],
+    [
+      'HTTP 429 with a Retry-After',
+      () => Promise.resolve(new Response('', { status: 429, headers: { 'Retry-After': '2' } })),
+    ],
+    ["the front end's overload page", () => Promise.resolve(html(OVERLOAD_HTML_BODY, 500))],
+    ['a dropped connection', () => Promise.reject(new TypeError('fetch failed'))],
+    ['a 200 that is not JSON', () => Promise.resolve(html(OVERLOAD_HTML_BODY, 200))],
+    ['a 200 with no molecule list', () => Promise.resolve(jsonResponse({}))],
+    ['an empty page that counts matches', () => Promise.resolve(held([], 3))],
+    [
+      'an empty page with no count',
+      () => Promise.resolve(jsonResponse({ molecules: [], page_meta: {} })),
+    ],
+  ])('leaves the miss unresolved on %s, one attempt', async (_label, answer) => {
+    const requests = upstream(answer);
+    const { value, error, elapsedMs } = await settleUnderFakeTimers(exact());
+    expect(error).toBeUndefined();
+    expect(value).toEqual({
+      items: [],
+      totalCount: 0,
+      totalCountCapped: false,
+      exactStructureMiss: { kind: 'unresolved' },
+    });
+    expect(requests).toHaveLength(2);
+    expect(elapsedMs).toBeLessThanOrEqual(500);
+  });
+
+  it('logs why a lookup failed, without the upstream body', async () => {
+    upstream(() => Promise.resolve(html(SECRET_BODY, 503)));
+    const c = ctx();
+    await settleUnderFakeTimers(exact(ASPIRIN_REWRITTEN, c));
+    expect(
+      (c.log as MockContextLogger).calls
+        .filter((call) => call.level === 'debug')
+        .map((call) => call.data),
+    ).toContainEqual({ reason: 'upstream_unavailable' });
+  });
+
+  it('returns an answer ChEMBL takes 28 s over', async () => {
+    upstream((url, init) => answersAfter(28_000, () => held(['CHEMBL25']))(url.href, init));
+    const { value } = await settleUnderFakeTimers(exact());
+    expect(value?.exactStructureMiss).toMatchObject({ moleculeIds: ['CHEMBL25'] });
+  });
+
+  it.each([
+    ['one request timeout', 0, undefined, 30_000],
+    ["what a slow miss left of the call's budget", 40_000, undefined, 45_000],
+    ["what a chained call's deadline has left", 0, 4_000, 4_000],
+  ])('gives a lookup that never answers %s', async (_label, missAfterMs, budgetMs, endsAtMs) => {
+    const requests = upstream((_url, init) => neverAnswers('', init), missAfterMs);
+    const { value, error, elapsedMs } = await settleUnderFakeTimers(
+      exact(
+        ASPIRIN_REWRITTEN,
+        ctx(),
+        budgetMs === undefined ? undefined : new CallDeadline(budgetMs),
+      ),
+    );
+    expect(error).toBeUndefined();
+    expect(value?.exactStructureMiss).toEqual({ kind: 'unresolved' });
+    expect(requests.filter((url) => url.searchParams.has(FLEXMATCH))).toHaveLength(1);
+    expect(elapsedMs).toBeGreaterThanOrEqual(endsAtMs);
+    expect(elapsedMs).toBeLessThanOrEqual(endsAtMs + 250);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rethrows a caller abort during the lookup rather than answering the miss', async () => {
+    upstream((_url, init) => neverAnswers('', init));
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 1_000);
+    const cancelled = createMockContext({ tenantId: 'default', signal: controller.signal });
+    const { value, error, elapsedMs } = await settleUnderFakeTimers(
+      exact(ASPIRIN_REWRITTEN, cancelled),
+    );
+    expect(value).toBeUndefined();
+    expect(error).toMatchObject({ name: 'AbortError' });
+    expect(error).not.toBeInstanceOf(McpError);
+    expect(elapsedMs).toBeLessThan(2_000);
   });
 });
 

@@ -14,7 +14,7 @@ import {
   optionalChemblIdInput,
   optionalChemblIdListInput,
 } from '@/mcp-server/input-normalization.js';
-import { mdInline } from '@/mcp-server/markdown-text.js';
+import { mdInline, mdNotice } from '@/mcp-server/markdown-text.js';
 import { getChemblService, ID_LOOKUP_CAP } from '@/services/chembl/chembl-service.js';
 import { canonicalDiseaseQuery, ONTOLOGY_ID } from '@/services/chembl/drug-search.js';
 
@@ -168,6 +168,7 @@ export const chemblSearchDrugs = tool('chembl_search_drugs', {
         'Guidance for an empty page, a limit served at the cap, or target IDs deferred past the cap.',
       ),
   },
+  enrichmentTrailer: { notice: { render: mdNotice } },
   errors: [
     {
       reason: 'missing_filter',

@@ -2998,9 +2998,10 @@ describe('chembl_get_bioactivities — inline page cursor (#17)', () => {
     const blankId = String(blank.structured.canvas_id);
     expect(blankId).not.toBe(omittedId);
     expect(blank.structured).toMatchObject({ spilled: true, staged_row_count: 120 });
-    // Apart from the canvas each minted, both surfaces read the same.
-    const anonymize = (surfaces: unknown, id: string) =>
-      JSON.stringify(surfaces).replaceAll(id, '<canvas>');
+    // Apart from the canvas each minted, both surfaces read the same. content[] is read
+    // as Markdown, since the escapes around a random ID depend on its characters.
+    const anonymize = ({ structured, text }: typeof blank, id: string) =>
+      JSON.stringify([structured, parseMarkdown(text).text]).replaceAll(id, '<canvas>');
     expect(anonymize(blank, blankId)).toBe(anonymize(omitted, omittedId));
     expect(tablesOn(fake, blankId).bioactivities).toHaveLength(120);
   });
@@ -3047,11 +3048,15 @@ describe('chembl_get_bioactivities — inline page cursor (#17)', () => {
     });
     const fitsOnlyOnCanvasId = 'one that fits inline stages only on a canvas_id you pass';
     const restagesOnIt = `nothing was written to canvas ${existing.canvasId}; re-call without cursor to re-stage the view on it.`;
-    for (const surface of [(bare.structured as { notice: string }).notice, bare.text]) {
+    const seen = (text: string) => parseMarkdown(text).text;
+    for (const surface of [(bare.structured as { notice: string }).notice, seen(bare.text)]) {
       expect(surface).toContain(fitsOnlyOnCanvasId);
       expect(surface).not.toContain('re-stage the view on it');
     }
-    for (const surface of [(onCanvas.structured as { notice: string }).notice, onCanvas.text]) {
+    for (const surface of [
+      (onCanvas.structured as { notice: string }).notice,
+      seen(onCanvas.text),
+    ]) {
       expect(surface).toContain(restagesOnIt);
       expect(surface).not.toContain(fitsOnlyOnCanvasId);
     }
@@ -3735,6 +3740,29 @@ describe('chembl_get_bioactivities — comments, variant, and source document (#
   });
 
   /**
+   * The trailer quotes the filters as the caller sent them (#69): each value reads
+   * back from `content[]` as `structuredContent.appliedFilters` carries it.
+   */
+  it('escapes every caller value in the content[] filters trailer', () => {
+    const hostile = (tag: string) => `${tag} [x](https://x.org) *a* &amp; <br>`;
+    const markdown = chemblGetBioactivities.enrichmentTrailer?.appliedFilters?.render?.({
+      scope: hostile('scope'),
+      standard_type: hostile('type'),
+      pchembl_value_min: 7,
+      assay_type: hostile('assay'),
+      organism: hostile('organism'),
+      variant: hostile('variant'),
+    });
+    const { text, nodes } = parseMarkdown(markdown ?? '');
+    expect(text.split('\n')).toEqual([
+      'Filters',
+      `Scope: ${hostile('scope')}`,
+      `standard_type: ${hostile('type')} | pchembl_value_min: 7 | assay_type: ${hostile('assay')} | organism: ${hostile('organism')} | variant: ${hostile('variant')}`,
+    ]);
+    expect(markupNodes(nodes)).toEqual(['heading']);
+  });
+
+  /**
    * variant parsing timing: the separator scan runs over caller-sized text, so it
    * must stay linear. Each shape doubles over a 64× span, checking the absolute CPU
    * bound at every size before the next, and the full-span ratio stays far below
@@ -4022,6 +4050,7 @@ describe('chembl_get_bioactivities — family parent, duplicate flag, and assay 
     expect(result.isError).toBeFalsy();
     return {
       output: chemblGetBioactivities.output.parse(result.structuredContent),
+      notice: (result.structuredContent as { notice?: string }).notice,
       text: result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'),
     };
   }
@@ -4075,12 +4104,16 @@ describe('chembl_get_bioactivities — family parent, duplicate flag, and assay 
       setCanvas(fake.cast());
       const rows = spillRows(potency_view === 'null_potency');
       fetchMock.mockImplementation(activityCorpus({ honest: 500, rows }));
-      const { output, text } = await contract({
+      const { output, notice, text } = await contract({
         target_chembl_id: 'CHEMBL203',
         potency_view,
         limit: 120,
       });
       expect(output).toMatchObject({ spilled: true, table_name: table, staged_row_count: 120 });
+      // The notice's SQL example pastes from content[] as it stands, its COUNT(*) unescaped.
+      const example = /SELECT .* DESC/.exec(notice ?? '')?.[0];
+      expect(example).toContain(`FROM ${table} `);
+      expect(text).toContain(example);
       expect(flagsIn(output.activities)).toEqual(FLAGS);
       expectRendered(text, Object.keys(RENDERED).map(Number));
 

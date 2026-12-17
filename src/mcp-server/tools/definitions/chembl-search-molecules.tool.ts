@@ -10,8 +10,8 @@
  * substructure search ceiling — or a filtered substructure total ChEMBL took from
  * only its first 30000 hits — as totalCountCapped, and fails an unparseable
  * similarity or substructure SMILES as invalid_structure. An exact structure
- * search with no match returns an empty page whose notice says only what the
- * route's 404 shows: no compound in ChEMBL has that canonical SMILES.
+ * search with no match returns an empty page whose notice says what ChEMBL holds
+ * with the same connectivity, or that the lookup could not tell.
  * @module mcp-server/tools/definitions/chembl-search-molecules
  */
 
@@ -20,9 +20,9 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { decodeCursor, encodeCursor, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { clampLimit, LIMIT_CEILING } from '@/mcp-server/input-normalization.js';
-import { mdInline } from '@/mcp-server/markdown-text.js';
+import { mdInline, mdNotice } from '@/mcp-server/markdown-text.js';
 import { getChemblService, SUBSTRUCTURE_SEARCH_CEILING } from '@/services/chembl/chembl-service.js';
-import type { MoleculePage, SearchType } from '@/services/chembl/types.js';
+import type { ExactStructureMiss, MoleculePage, SearchType } from '@/services/chembl/types.js';
 
 /** The most molecules one call returns; a larger `limit` is served at this cap. */
 const MAX_LIMIT = 100;
@@ -40,6 +40,38 @@ const BROADEN_HINT: Record<SearchType, string> = {
   similarity: 'check the SMILES or lower the similarity threshold',
   substructure: 'check the SMILES or try a smaller substructure',
 };
+
+/**
+ * What an exact structure search tells a caller whose SMILES no compound has as its
+ * canonical SMILES. Only `not_held` says ChEMBL lacks the structure, and it names
+ * the ways the compound can still be there; every other state names what is still
+ * open and the call that settles it.
+ */
+function exactMissNotice(miss: ExactStructureMiss, maxPhaseMin: number | undefined): string {
+  switch (miss.kind) {
+    case 'same_connectivity': {
+      const { moleculeIds, total } = miss;
+      const ids = moleculeIds.join(', ');
+      const count =
+        total === 1 ? '1 compound ChEMBL holds shares' : `${total} compounds ChEMBL holds share`;
+      const matches =
+        total > moleculeIds.length
+          ? `${count} its connectivity, the first ${moleculeIds.length} being ${ids}.`
+          : `${count} its connectivity: ${ids}.`;
+      const unfiltered =
+        maxPhaseMin === undefined ? '' : ' max_phase_min was not applied to these matches.';
+      return `${matches} A match can be this compound in another notation, or differ from it in stereochemistry, isotopes, charge, or salt form: search an ID with search_type "name" and compare its canonical_smiles.${unfiltered}`;
+    }
+    case 'not_held':
+      return 'No compound ChEMBL records a structure for shares its connectivity either, so it is not held in another notation of the same tautomer. ChEMBL treats keto and enol tautomers as different structures, and finds a compound with no recorded structure only by name, so search the name before taking the compound as absent; for related compounds, run search_type "similarity" or "substructure".';
+    case 'multi_component':
+      return 'It has more than one component, and ChEMBL matches most salts and mixtures only through their parent compound, so it may still be held. Search the main component alone, without the counterion, to find the parent; a search_type "name" search on the parent\'s name then lists its salts.';
+    case 'no_inchi_key':
+      return 'ChEMBL could not derive an InChIKey from it to check other notations: either ChEMBL cannot read the SMILES, or the structure has no InChIKey, as with a wildcard or R-group atom or a very large molecule. Check the SMILES for an unclosed ring or parenthesis or an atom over its valence; for a structure with an open position, run search_type "substructure" on its fixed part.';
+    case 'unresolved':
+      return 'ChEMBL did not complete the check for other notations, so the compound may still be held under one, or the SMILES may be unreadable. Retry, or run search_type "similarity" with similarity_threshold 100: it finds a single-component compound in any notation of the same tautomer, beside any other compound sharing its fingerprint (compare each hit\'s canonical_smiles), can miss a salt or mixture, and fails a SMILES ChEMBL cannot read as invalid_structure.';
+  }
+}
 
 const MoleculeSchema = z
   .object({
@@ -129,7 +161,7 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       .enum(['name', 'exact', 'similarity', 'substructure'])
       .default('name')
       .describe(
-        "name = text lookup (query); exact = matches ChEMBL's canonical SMILES, so a compound written another way misses; similarity = Tanimoto ≥ threshold; substructure = contains the structure. All structure modes need `structure`.",
+        "name = text lookup (query); exact = matches ChEMBL's canonical SMILES, so a compound written another way misses, and the notice says what ChEMBL holds with the same connectivity; similarity = Tanimoto ≥ threshold; substructure = contains the structure. All structure modes need `structure`.",
       ),
     similarity_threshold: z
       .number()
@@ -192,9 +224,10 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       .string()
       .optional()
       .describe(
-        'Guidance when nothing matched — echoes the query and max_phase_min and suggests how to broaden — the disclosure that a limit above the maximum was served at the maximum, each input the chosen search_type ignored (query on a structure search, structure on a name search, a similarity_threshold other than 70 on any search but similarity), and, when totalCountCapped is true, why the total is a lower bound and how to narrow below it.',
+        'Guidance when nothing matched — echoes the query and max_phase_min and suggests how to broaden, or, for an exact structure search, names the compounds ChEMBL holds with the same connectivity or says why it could not tell — the disclosure that a limit above the maximum was served at the maximum, each input the chosen search_type ignored (query on a structure search, structure on a name search, a similarity_threshold other than 70 on any search but similarity), and, when totalCountCapped is true, why the total is a lower bound and how to narrow below it.',
       ),
   },
+  enrichmentTrailer: { notice: { render: mdNotice } },
   errors: [
     {
       reason: 'rate_limited',
@@ -351,16 +384,12 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
         } else if (offset > 0 && page.totalCount > 0) {
           tail = `That cursor starts past the end of the ${page.totalCount} compounds matching ${what} — the walk is complete.`;
         } else if (page.exactStructureMiss) {
-          /**
-           * The exact route's 404 covers three causes it cannot tell apart, so the
-           * notice states only what it shows. max_phase_min applies to a hit alone:
-           * advising a retry without it would send the caller after nothing.
-           */
+          // max_phase_min applies to a hit alone: advising a retry without it would send the caller after nothing.
           const unfiltered =
             maxPhaseMin === undefined
               ? ''
               : `, so max_phase_min=${maxPhaseMin} had nothing to filter`;
-          tail = `No compound in ChEMBL has the canonical SMILES "${structure}"${unfiltered}. An exact search matches ChEMBL's canonical SMILES, so a compound ChEMBL holds misses when written another way, and so does a SMILES ChEMBL cannot read. Run search_type "similarity" with similarity_threshold 100 to tell these apart: it finds the compound however it is written, beside any other compound sharing its fingerprint (compare each hit's canonical_smiles), and fails a SMILES ChEMBL cannot read as invalid_structure.`;
+          tail = `No compound in ChEMBL has the canonical SMILES "${structure}"${unfiltered}. ${exactMissNotice(page.exactStructureMiss, maxPhaseMin)}`;
         } else {
           const noMatch =
             maxPhaseMin === undefined

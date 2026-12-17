@@ -408,15 +408,34 @@ export interface Page<T> {
   totalCount: number;
 }
 
+/**
+ * What ChEMBL's `flexmatch` filter shows about a SMILES no compound has as its
+ * canonical SMILES. The filter compares the connectivity layer of the SMILES's
+ * InChIKey with each compound's parent:
+ *
+ * - `same_connectivity` — it matched `total` compounds, `moleculeIds` the first of
+ *   them. A match can differ in notation, stereochemistry, isotopes, charge, or
+ *   salt form.
+ * - `not_held` — it matched none: no compound with that structure is recorded. The
+ *   other keto or enol tautomer is a different structure, with its own InChIKey.
+ * - `multi_component` — it matched none, but the SMILES has several components, and
+ *   a salt ChEMBL files under its parent never matches as a whole. Unknown.
+ * - `no_inchi_key` — ChEMBL could not derive an InChIKey: it cannot read the SMILES,
+ *   or the structure has none (a wildcard or R-group atom, a very large molecule).
+ * - `unresolved` — the request failed, ran out of time, or answered something else.
+ */
+export type ExactStructureMiss =
+  | { kind: 'same_connectivity'; moleculeIds: string[]; total: number }
+  | { kind: 'not_held' | 'multi_component' | 'no_inchi_key' | 'unresolved' };
+
 /** A page of a molecule search, whose route may stop counting at a ceiling. */
 export interface MoleculePage extends Page<Molecule> {
   /**
    * Set only on an exact structure search ChEMBL answered with 404: no compound
-   * in ChEMBL has that canonical SMILES. The route sends the same 404 for a SMILES
-   * it cannot read and for a compound it holds written other than its canonical
-   * SMILES. Absent on every other page, an exact hit `maxPhaseMin` dropped included.
+   * in ChEMBL has that canonical SMILES, and this is what a second lookup shows
+   * about why. Absent on every other page, an exact hit `maxPhaseMin` dropped included.
    */
-  exactStructureMiss?: true;
+  exactStructureMiss?: ExactStructureMiss;
   /**
    * `totalCount` is a lower bound rather than a count: the search route's ceiling
    * (at least that many compounds match, and ChEMBL serves no row past it), or a

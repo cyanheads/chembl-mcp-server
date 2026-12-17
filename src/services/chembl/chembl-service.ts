@@ -26,6 +26,7 @@ import {
   defaultIsTransient,
   fetchWithTimeout,
   type Pacer,
+  type RequestContext,
   requestContextService,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
@@ -39,6 +40,7 @@ import type {
   Document,
   DrugInfo,
   DrugReference,
+  ExactStructureMiss,
   GetActivitiesOptions,
   Indication,
   ListFailure,
@@ -109,18 +111,30 @@ const UNPARSEABLE_STRUCTURE_MARKERS = [
 ] as const;
 
 /**
- * Whether a raw `fetchWithTimeout` failure is an HTTP 500 naming an unparseable
- * query structure — read from the body the framework captured (`data.body`, its
- * head and tail), never from the message. Meaningful only for a request to the
- * similarity or substructure route; {@link JsonFetchOptions.structureQuery} scopes it.
+ * The text ChEMBL's molecule list answers a `flexmatch` SMILES with, under HTTP 400,
+ * when it derives no InChIKey from it. An unreadable SMILES and a valid one with no
+ * InChI (`*CC(=O)O`) get the same body, so it never shows which.
+ */
+const NO_INCHI_KEY_MARKER = 'could not generate an inchi key';
+
+/**
+ * Whether a raw `fetchWithTimeout` failure is an HTTP `status` whose body holds one
+ * of `markers` — read from the body the framework captured (`data.body`, its head
+ * and tail), never from the message.
+ */
+function isFailureNaming(error: unknown, status: number, markers: readonly string[]): boolean {
+  if (!(error instanceof McpError) || error.data?.status !== status) return false;
+  const { body } = error.data;
+  return typeof body === 'string' && markers.some((marker) => body.includes(marker));
+}
+
+/**
+ * Whether a raw failure names an unparseable query structure. Meaningful only for a
+ * request to the similarity or substructure route;
+ * {@link JsonFetchOptions.structureQuery} scopes it.
  */
 function isUnparseableStructure(error: unknown): boolean {
-  if (!(error instanceof McpError) || error.data?.status !== 500) return false;
-  const body = error.data.body;
-  return (
-    typeof body === 'string' &&
-    UNPARSEABLE_STRUCTURE_MARKERS.some((marker) => body.includes(marker))
-  );
+  return isFailureNaming(error, 500, UNPARSEABLE_STRUCTURE_MARKERS);
 }
 
 /**
@@ -268,6 +282,15 @@ export const CALL_DEADLINE_MS = 45_000;
  */
 const STANDARD_TYPE_SPELLING_BUDGET_MS = 5_000;
 
+/** The most compound IDs {@link ExactStructureMiss} names; its `total` counts the rest. */
+const EXACT_MISS_MATCH_CAP = 25;
+
+/** `withRetry`'s first backoff. ChEMBL's limits are unspecified, so a 429 or 5xx waits longer than the default 1 s. */
+const RETRY_BASE_DELAY_MS = 1_500;
+
+/** How often a read is sent again unless its {@link JsonFetchOptions} say otherwise, `withRetry`'s own default. */
+const MAX_RETRIES = 3;
+
 /**
  * One call's upstream time budget, as an absolute expiry. Every request the call
  * makes draws on the same instance, so chained and concurrent requests (a count
@@ -301,10 +324,16 @@ interface WalkFailure {
 
 /** How {@link ChemblService.fetchJson} runs one request, beyond the call deadline every request draws on. */
 interface JsonFetchOptions {
-  /** Retries after the first attempt; `withRetry`'s default when omitted. */
+  /**
+   * False keeps every attempt to one request cut at CHEMBL_REQUEST_TIMEOUT_MS, even
+   * when the budget could not hold another full attempt after it. Defaults to true,
+   * except that a request with `maxRetries: 0` never sends a second one.
+   */
+  hedge?: boolean;
+  /** Requests after the first one; {@link MAX_RETRIES} when omitted. */
   maxRetries?: number;
-  /** Runs as each attempt starts, before the attempt queues. */
-  onAttempt?: () => void;
+  /** Runs once, with how long the request that answered took, its wait for a page slot included. */
+  onAnswer?: (tookMs: number) => void;
   /** Queue each attempt on the spill-page limiter. */
   paced?: boolean;
   /** Replaces `ctx.signal`, for a walk that can abandon its own requests. */
@@ -315,6 +344,20 @@ interface JsonFetchOptions {
    * fails as `invalid_structure`.
    */
   structureQuery?: boolean;
+}
+
+/** One {@link ChemblService.fetchJson} read, as its attempts share it. */
+interface JsonRead {
+  deadline: CallDeadline;
+  /** Set once an attempt sends its second request, which takes every request the read has left. */
+  doubled: boolean;
+  isTransient: (error: unknown) => boolean;
+  operation: string;
+  reqCtx: RequestContext;
+  request: JsonFetchOptions;
+  /** How many more requests the read may send, counted across its attempts. */
+  requestsLeft: number;
+  url: string;
 }
 
 /**
@@ -835,21 +878,24 @@ export class ChemblService {
    * and the upstream URL in its `data` — would propagate to the client on a
    * public server. This is the single chokepoint for every ChEMBL call.
    *
-   * Every attempt draws on `deadline`: no request starts once it is spent, each
-   * attempt's timeout is CHEMBL_REQUEST_TIMEOUT_MS or what the budget has left,
-   * whichever is less, and `withRetry` stops its ladder at the expiry, or before an
-   * exponential backoff that would outlast it — either surfacing as the retryable
-   * `upstream_timeout`, its `retry_deadline_exceeded` cause kept for
-   * {@link isRetryBudgetStop}. A `Retry-After` wait that would outlast the budget
-   * rethrows the attempt's own error instead (e.g. `rate_limited`), since waiting
-   * out the window the upstream named is still the caller's move. A `paced`
-   * request queues on the spill-page limiter inside each attempt, so a retry
-   * re-queues and the wait is charged to the budget; `signal` replaces
-   * `ctx.signal` for a walk that can abandon its own requests; `onAttempt` runs as
-   * each attempt starts, so a walk can time a page's final attempt; `maxRetries`
-   * replaces the retry count; `structureQuery` marks a similarity or substructure
-   * search, whose 500 for an unparseable query SMILES is neither retried nor
-   * reported as an outage ({@link sanitizeUpstreamError}). A caller abort is
+   * Every attempt draws on `deadline`: no request starts once it is spent, and
+   * `withRetry` stops its ladder at the expiry, or before an exponential backoff
+   * that would outlast it — either surfacing as the retryable `upstream_timeout`,
+   * its `retry_deadline_exceeded` cause kept for {@link isRetryBudgetStop}. A
+   * `Retry-After` wait that would outlast the budget rethrows the attempt's own
+   * error instead (e.g. `rate_limited`), since waiting out the window the upstream
+   * named is still the caller's move.
+   *
+   * {@link runAttempt} runs each attempt: one request, or two side by side once the
+   * budget has no room for another full attempt, which `hedge: false` and
+   * `maxRetries: 0` both hold to one. However they are split, a read never sends more
+   * than `maxRetries` requests after its first. A `paced` request queues on the
+   * spill-page limiter, so a retry re-queues and the wait is charged to the budget;
+   * `signal` replaces `ctx.signal` for a walk that can abandon its own requests;
+   * `onAnswer` reports how long the request that answered took, so a walk can time a
+   * page without its failed attempts; `structureQuery` marks a similarity or
+   * substructure search, whose 500 for an unparseable query SMILES is neither retried
+   * nor reported as an outage ({@link sanitizeUpstreamError}). A caller abort is
    * rethrown as the caller's reason, never sanitized into an upstream failure.
    */
   private async fetchJson<T>(
@@ -871,17 +917,19 @@ export class ChemblService {
       operation,
       parentContext: ctx,
     });
-    const send = async (signal: AbortSignal): Promise<T> => {
-      const response = await fetchWithTimeout(
-        url,
-        Math.min(this.timeoutMs, deadline.remainingMs),
-        reqCtx,
-        {
-          signal,
-          headers: { Accept: 'application/json', 'User-Agent': 'chembl-mcp-server' },
-        },
-      );
-      return (await response.json()) as T;
+    const isTransient = (error: unknown) =>
+      // An unparseable query SMILES fails the same way on every attempt.
+      !(request.structureQuery && isUnparseableStructure(error)) && defaultIsTransient(error);
+    const maxRetries = request.maxRetries ?? MAX_RETRIES;
+    const read: JsonRead = {
+      deadline,
+      doubled: false,
+      isTransient,
+      operation,
+      reqCtx,
+      request,
+      requestsLeft: maxRetries + 1,
+      url,
     };
     try {
       if (deadline.expired) {
@@ -889,28 +937,117 @@ export class ChemblService {
           budgetMs: deadline.budgetMs,
         });
       }
-      return await withRetry(
-        ({ signal }) => {
-          request.onAttempt?.();
-          return request.paced ? this.pagePacer.run(send, { signal }) : send(signal);
-        },
-        {
-          operation,
-          context: reqCtx,
-          // ChEMBL is generous but unspecified — be a good citizen on 429/5xx.
-          baseDelayMs: 1500,
-          signal: request.signal ?? ctx.signal,
-          deadlineMs: deadline.remainingMs,
-          ...(request.maxRetries !== undefined && { maxRetries: request.maxRetries }),
-          // An unparseable query SMILES fails the same way on every attempt.
-          isTransient: (error) =>
-            !(request.structureQuery && isUnparseableStructure(error)) && defaultIsTransient(error),
-        },
-      );
+      return await withRetry(({ signal }) => this.runAttempt<T>(read, signal), {
+        operation,
+        context: reqCtx,
+        baseDelayMs: RETRY_BASE_DELAY_MS,
+        signal: request.signal ?? ctx.signal,
+        deadlineMs: deadline.remainingMs,
+        maxRetries,
+        isTransient: (error) => !read.doubled && isTransient(error),
+      });
     } catch (err) {
       ctx.signal.throwIfAborted();
       throw sanitizeUpstreamError(err, operation, { structureQuery: request.structureQuery });
     }
+  }
+
+  /**
+   * One attempt at a read. While the budget holds another full attempt after this
+   * one, it is a single request cut at CHEMBL_REQUEST_TIMEOUT_MS. Once it does not,
+   * a cut would leave the retry less time than the read has already taken, so the
+   * request runs on what the budget has left, and a second goes out beside it when
+   * CHEMBL_REQUEST_TIMEOUT_MS passes unanswered: a slow read finishes on the first,
+   * a hung one is answered by the second. The first may never settle, so the second
+   * takes the read's remaining retries: when it fails it is sent again after a
+   * backoff, still beside the first. The first answer settles the attempt, as does
+   * the first failure a retry would not change; a transient failure waits for the
+   * side still running. Settling cancels whatever is left.
+   *
+   * Each request of a `paced` read takes its own page slot, and the second goes out
+   * only into a free one. With none, the first is cut and the read retried as if the
+   * budget could repeat it: hung requests would otherwise hold every slot to the
+   * deadline, with each second request and every other call's page queued behind them.
+   */
+  private async runAttempt<T>(read: JsonRead, attemptSignal: AbortSignal): Promise<T> {
+    const { deadline, isTransient, operation, reqCtx, request } = read;
+    const hedge = (request.hedge ?? true) && request.maxRetries !== 0;
+    const settled = new AbortController();
+    const attempt = AbortSignal.any([attemptSignal, settled.signal]);
+    let secondRequest: ReturnType<typeof setTimeout> | undefined;
+    let running = 0;
+    read.requestsLeft -= 1;
+    try {
+      const answer = await new Promise<{ body: T; tookMs: number }>((resolve, reject) => {
+        const race = (side: Promise<{ body: T; tookMs: number }>) => {
+          running += 1;
+          side.then(resolve, (error: unknown) => {
+            running -= 1;
+            if (running === 0 || !isTransient(error)) reject(error);
+          });
+        };
+        const startSecond = async () => {
+          if (request.paced && !(await this.hasFreePageSlot())) {
+            reject(timeout('The request timed out with no page slot free for a second one.'));
+            return;
+          }
+          // The attempt can settle while the slot is checked.
+          if (attempt.aborted) return;
+          read.doubled = true;
+          race(
+            withRetry(({ signal }) => ask(signal), {
+              operation,
+              context: reqCtx,
+              baseDelayMs: RETRY_BASE_DELAY_MS,
+              signal: attempt,
+              deadlineMs: deadline.remainingMs,
+              maxRetries: read.requestsLeft - 1,
+              isTransient,
+            }),
+          );
+        };
+        const ask = async (askSignal: AbortSignal, onRunToBudget?: () => void) => {
+          const startedAt = Date.now();
+          const send = async (signal: AbortSignal) => {
+            // Read as the request goes out: a wait for a page slot has already been charged.
+            const { remainingMs } = deadline;
+            const runToBudget = hedge && remainingMs < 2 * this.timeoutMs + RETRY_BASE_DELAY_MS;
+            // A second request with less time left than a backoff takes would only be abandoned.
+            const secondHasTime = remainingMs > this.timeoutMs + RETRY_BASE_DELAY_MS;
+            if (runToBudget && secondHasTime) onRunToBudget?.();
+            const response = await fetchWithTimeout(
+              read.url,
+              runToBudget ? remainingMs : Math.min(this.timeoutMs, remainingMs),
+              reqCtx,
+              {
+                signal,
+                headers: { Accept: 'application/json', 'User-Agent': 'chembl-mcp-server' },
+              },
+            );
+            return (await response.json()) as T;
+          };
+          const body = await (request.paced
+            ? this.pagePacer.run(send, { signal: askSignal })
+            : send(askSignal));
+          return { body, tookMs: Date.now() - startedAt };
+        };
+        race(
+          ask(attempt, () => {
+            if (read.requestsLeft > 0) secondRequest = setTimeout(startSecond, this.timeoutMs);
+          }),
+        );
+      });
+      request.onAnswer?.(answer.tookMs);
+      return answer.body;
+    } finally {
+      clearTimeout(secondRequest);
+      settled.abort();
+    }
+  }
+
+  /** Whether a page request sent now would go out without queueing: an empty task runs only if it need not wait. */
+  private hasFreePageSlot(): Promise<boolean> {
+    return this.pagePacer.run(async () => true, { maxWaitMs: 0 }).catch(() => false);
   }
 
   /** {@link fetchJson} for a list or search route: a 404 fails as the outage it is ({@link listRouteFailure}). */
@@ -1138,8 +1275,8 @@ export class ChemblService {
    * {@link lookupMoleculeByIdentifier} windows its record. It answers one empty
    * `text/html` 404 for a structure ChEMBL does not hold, a SMILES it cannot read,
    * and a compound it holds written other than its canonical SMILES, so the 404
-   * is a miss: an empty page marked `exactStructureMiss`, which tells it apart
-   * from a hit `maxPhaseMin` dropped.
+   * is a miss: an empty page whose `exactStructureMiss` tells it apart from a hit
+   * `maxPhaseMin` dropped, and says which of those {@link explainExactMiss} found.
    *
    * `opts.maxPhaseMin` rides the similarity and substructure routes as
    * `max_phase__gte`. The exact route is a by-resource fetch, so — as in
@@ -1196,7 +1333,12 @@ export class ChemblService {
         err instanceof McpError &&
         err.code === JsonRpcErrorCode.NotFound
       ) {
-        return { items: [], totalCount: 0, totalCountCapped: false, exactStructureMiss: true };
+        return {
+          items: [],
+          totalCount: 0,
+          totalCountCapped: false,
+          exactStructureMiss: await this.explainExactMiss(opts.structure, ctx, deadline),
+        };
       }
       throw listRouteFailure(err, operation);
     }
@@ -1225,6 +1367,52 @@ export class ChemblService {
         (totalCount === SUBSTRUCTURE_SEARCH_CEILING ||
           unfilteredTotal === SUBSTRUCTURE_SEARCH_CEILING),
     };
+  }
+
+  /**
+   * Why the exact route found no compound for `structure`, from one `flexmatch`
+   * request on the molecule list. Best effort, since the miss is already answered:
+   * one attempt cut at CHEMBL_REQUEST_TIMEOUT_MS or at what `deadline` has left,
+   * and a failure reads as `unresolved`, logged by reason. A caller abort rethrows.
+   * `not_held` needs ChEMBL to count zero matches: an answer without a count, or
+   * one counting matches it does not list, is `unresolved` too.
+   */
+  private async explainExactMiss(
+    structure: string,
+    ctx: Context,
+    deadline: CallDeadline,
+  ): Promise<ExactStructureMiss> {
+    const url = this.buildUrl('molecule', {
+      molecule_structures__canonical_smiles__flexmatch: structure,
+      limit: EXACT_MISS_MATCH_CAP,
+      only: 'molecule_chembl_id',
+    });
+    const operation = 'ChemblService.explainExactMiss';
+    try {
+      const raw = await this.fetchList<RawStructurePage>(url, operation, ctx, deadline, {
+        maxRetries: 0,
+      });
+      const moleculeIds = (raw.molecules ?? []).flatMap(
+        (m) => toStringOrNull(m.molecule_chembl_id) ?? [],
+      );
+      const total = raw.page_meta?.total_count;
+      if (moleculeIds.length > 0) {
+        return { kind: 'same_connectivity', moleculeIds, total: total ?? moleculeIds.length };
+      }
+      if (total !== 0) return { kind: 'unresolved' };
+      // `.` separates components in SMILES and appears nowhere else in it.
+      return { kind: structure.includes('.') ? 'multi_component' : 'not_held' };
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      // fetchJson keeps the raw failure, the only one that carries the body, as the cause.
+      if (error instanceof McpError && isFailureNaming(error.cause, 400, [NO_INCHI_KEY_MARKER])) {
+        return { kind: 'no_inchi_key' };
+      }
+      ctx.log.debug('Exact-structure miss lookup failed — the miss stays unexplained.', {
+        reason: error instanceof McpError ? error.data?.reason : undefined,
+      });
+      return { kind: 'unresolved' };
+    }
   }
 
   /**
@@ -1801,12 +1989,12 @@ export class ChemblService {
    * inside its retry, so concurrent spills share one in-flight ceiling.
    *
    * Every request draws on `walk.deadline`, and no page starts unless more of it is
-   * left than the latest page to land took on its final attempt, queueing
+   * left than the latest page to land took on the request that answered it, queueing
    * included: a page the budget would not hold would only be abandoned at the
-   * deadline, after ChEMBL had computed it. A landed page's failed attempts and
-   * their backoff are left out, since a fresh page does not wait them out. Once
-   * the budget would not hold another page, the walk ends after the pages already
-   * in flight and calls `walk.onDeadline`. The first page that fails abandons the
+   * deadline, after ChEMBL had computed it. A landed page's failed or unanswered
+   * requests and their backoff are left out, since a fresh page does not wait them
+   * out. Once the budget would not hold another page, the walk ends after the pages
+   * already in flight and calls `walk.onDeadline`. The first page that fails abandons the
    * walk's other pages, queued or in flight. When the deadline caused that
    * failure — it expired, or a page's retries stopped short of an exponential
    * backoff it would outlast — the walk ends after the contiguous prefix it has
@@ -1831,11 +2019,10 @@ export class ChemblService {
     const pageSize = this.maxPageSize;
     const abandon = new AbortController();
     const request = { paced: true, signal: AbortSignal.any([ctx.signal, abandon.signal]) };
-    /** How long the latest page to land took on its final attempt, queueing included. */
+    /** How long the latest page to land took on the request that answered it, queueing included. */
     let latestPageMs = 0;
-    const fetchPage = async (offset: number) => {
-      let attemptedAt = Date.now();
-      const page = await this.fetchActivityPage(
+    const fetchPage = (offset: number) =>
+      this.fetchActivityPage(
         opts,
         offset,
         pageSize,
@@ -1844,14 +2031,17 @@ export class ChemblService {
         'ChemblService.spillActivities',
         {
           ...request,
-          onAttempt: () => {
-            attemptedAt = Date.now();
+          /**
+           * Only the first page fails the call when it times out, and it is in flight
+           * alone. A later one ends the walk with the rows already fetched, so it
+           * keeps to one request and frees its shared slot at the attempt timeout.
+           */
+          hedge: offset === 0,
+          onAnswer: (tookMs) => {
+            latestPageMs = tookMs;
           },
         },
       );
-      latestPageMs = Date.now() - attemptedAt;
-      return page;
-    };
     const budgetHoldsAPage = () => walk.deadline.remainingMs > latestPageMs;
     const state: { failure?: WalkFailure } = {};
     /** Settles with the page's rows, or with `undefined` once it failed — never rejects. */

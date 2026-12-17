@@ -18,7 +18,7 @@ import {
   LIMIT_CEILING,
   optionalCodeInput,
 } from '@/mcp-server/input-normalization.js';
-import { mdInline } from '@/mcp-server/markdown-text.js';
+import { mdInline, mdNotice } from '@/mcp-server/markdown-text.js';
 import { getChemblService } from '@/services/chembl/chembl-service.js';
 
 /** The most targets one call returns; a larger `limit` is served at this cap. */
@@ -209,6 +209,7 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
         'Guidance when no target matched — echoes every filter sent, names the organism or target_type form ChEMBL matches, and suggests how to broaden — and the disclosure that a limit above the maximum was served at the maximum.',
       ),
   },
+  enrichmentTrailer: { notice: { render: mdNotice } },
   errors: [
     {
       reason: 'rate_limited',

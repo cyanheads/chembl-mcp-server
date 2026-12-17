@@ -30,7 +30,7 @@ const ServerConfigSchema = z.object({
     .positive()
     .default(30_000)
     .describe(
-      "Per-attempt timeout in milliseconds for an upstream ChEMBL request, capped by what is left of the call's time budget (45 s for most calls, CHEMBL_SPILL_DEADLINE_MS for a bioactivity spill).",
+      "Per-attempt timeout in milliseconds for an upstream ChEMBL request, capped by what is left of the call's time budget (45 s for most calls, CHEMBL_SPILL_DEADLINE_MS for a bioactivity spill). Once the budget has no room for another full attempt, the request runs to the budget's end instead, and a second one goes out beside it when this timeout passes. A spill page is cut at the timeout instead, unless it is the first and a page slot is free for that second request.",
     ),
   maxPageSize: z.coerce
     .number()

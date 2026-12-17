@@ -20,6 +20,9 @@
  *   4. The advertised JSON Schema admits every raw form a handler normalizes (#41),
  *      checked as whole argument objects against `required`, `additionalProperties`,
  *      and each property's keywords.
+ *   5. A `notice`, which quotes the caller's input, reads back from `content[]` as
+ *      the text `structuredContent` carries (#69). The framework writes it as raw
+ *      Markdown unless the definition renders it, so every tool declaring one must.
  *
  * `runToolContract` runs a definition through the production contract boundary —
  * input validation, handler, `format()`, enrichment merge, error envelope — so
@@ -43,6 +46,7 @@ import { chemblSearchDrugs } from '@/mcp-server/tools/definitions/chembl-search-
 import { chemblSearchMolecules } from '@/mcp-server/tools/definitions/chembl-search-molecules.tool.js';
 import { chemblSearchTargets } from '@/mcp-server/tools/definitions/chembl-search-targets.tool.js';
 import { initChemblService } from '@/services/chembl/chembl-service.js';
+import { markupNodes, parseMarkdown } from '../_commonmark.js';
 import { drugFamilyUpstream, IMATINIB } from '../_fake-drug-family-upstream.js';
 
 /** A `canvas_id` of the shape `CanvasIdSchema` advertises (`^[A-Za-z0-9_-]{10}$`). */
@@ -294,6 +298,78 @@ describe('success reaches both wire surfaces', () => {
     expect(domain?.text).toContain('**CHEMBL25** — ASPIRIN');
     expect(trailer?.text).toContain('**1 total**');
     expect(trailer?.text).toContain('**cap:** 25');
+  });
+});
+
+/** Text that raw interpolation would turn into a link, emphasis, a decoded entity, and a code span. */
+const HOSTILE_INPUT = '[x](https://x.org) *a* &amp; `b`';
+
+describe('a notice reads the same on both wire surfaces (#69)', () => {
+  const noticeTools = TOOLS.map((t) => t.def).filter((def) => 'notice' in (def.enrichment ?? {}));
+
+  it('covers the seven tools that declare a notice', () => {
+    expect(noticeTools).toHaveLength(7);
+  });
+
+  it.each(noticeTools.map((def) => [def.name, def] as const))(
+    '%s renders its notice escaped',
+    (_name, def) => {
+      const trailer = def.enrichmentTrailer as
+        | { notice?: { render?: (notice: string) => string } }
+        | undefined;
+      const { text, nodes } = parseMarkdown(trailer?.notice?.render?.(HOSTILE_INPUT) ?? '');
+      expect(text).toBe(HOSTILE_INPUT);
+      expect(markupNodes(nodes)).toEqual(['block_quote']);
+    },
+  );
+
+  it.each([
+    [
+      'a name query',
+      () => runToolContract(chemblSearchMolecules, { query: HOSTILE_INPUT }),
+      HOSTILE_INPUT,
+    ],
+    [
+      'a structure, its chiral center shaped like a link',
+      () =>
+        runToolContract(chemblSearchMolecules, {
+          search_type: 'similarity',
+          structure: 'C[C@H](N)C(=O)O',
+        }),
+      'C[C@H](N)C(=O)O',
+    ],
+    [
+      'a target query',
+      () => runToolContract(chemblSearchTargets, { query: HOSTILE_INPUT }),
+      HOSTILE_INPUT,
+    ],
+    [
+      'an organism filter',
+      () =>
+        runToolContract(chemblGetBioactivities, {
+          target_chembl_id: 'CHEMBL203',
+          organism: HOSTILE_INPUT,
+        }),
+      HOSTILE_INPUT,
+    ],
+  ])('echoes %s in a zero-hit notice as sent', async (_label, call, echoed) => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        jsonResponse({
+          molecules: [],
+          targets: [],
+          activities: [],
+          page_meta: { total_count: 0, next: null },
+        }),
+      ),
+    );
+    const result = await call();
+    expect(result.isError).toBeFalsy();
+    const { notice } = result.structuredContent as { notice?: string };
+    expect(notice).toContain(echoed);
+    const { text, nodes } = parseMarkdown(contentText(result));
+    expect(text.split('\n')).toContain(notice);
+    for (const built of ['link', 'emph'] as const) expect(nodes.has(built)).toBe(false);
   });
 });
 

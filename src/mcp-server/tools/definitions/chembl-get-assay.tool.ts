@@ -12,7 +12,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { count } from '@/mcp-server/count-noun.js';
 import { chemblIdListInput, ID_LIST_CEILING } from '@/mcp-server/input-normalization.js';
-import { mdInline, mdLineStart } from '@/mcp-server/markdown-text.js';
+import { mdInline, mdLineStart, mdNotice } from '@/mcp-server/markdown-text.js';
 import { getChemblService, ID_LOOKUP_CAP } from '@/services/chembl/chembl-service.js';
 
 const AssaySchema = z
@@ -141,6 +141,7 @@ export const chemblGetAssay = tool('chembl_get_assay', {
       ),
   },
 
+  enrichmentTrailer: { notice: { render: mdNotice } },
   errors: [
     {
       reason: 'rate_limited',
