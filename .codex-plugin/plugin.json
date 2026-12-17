@@ -1,6 +1,6 @@
 {
   "name": "chembl-mcp-server",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Link compounds to protein targets, rank bioactivity, and look up drug mechanisms and indications.",
   "author": {
     "name": "cyanheads",
