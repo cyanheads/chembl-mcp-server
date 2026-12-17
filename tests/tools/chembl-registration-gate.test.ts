@@ -13,7 +13,8 @@
  * throw at import, and must instead fail the full parse inside `setup()`, where
  * the framework turns it into the configuration banner. Then the DataCanvas
  * default `index.ts` applies at import: an unset or empty CANVAS_PROVIDER_TYPE
- * reads as duckdb, and an explicit value is kept. Last, the `.env` load at
+ * reads as duckdb, and an explicit value is kept. Then the instructions' account
+ * of a list left out of chembl_get_drug_info's sections (#72). Last, the `.env` load at
  * import: it validates no framework variable (an invalid one is left to the
  * parse `createApp()` runs inside its error boundary), it survives a `.env` it
  * cannot read, and a `.env` in the working directory sets CANVAS_PROVIDER_TYPE
@@ -191,6 +192,7 @@ describe('isDataframeDropEnabled — the module-load flag read (#30)', () => {
 
 /** The slice of `createApp()` options these tests read. */
 interface IndexOptions {
+  instructions: string;
   setup: (core: { canvas: undefined }) => void;
   tools: Array<{ name: string }>;
 }
@@ -323,6 +325,21 @@ describe('src/index.ts — server config parsed in setup() (#30)', () => {
     const { options } = await loadIndex();
     expect(runSetup(options)).toBeUndefined();
     expect(initChemblServiceMock.mock.calls[0]?.[0]).toMatchObject(parsed);
+  });
+});
+
+/**
+ * chembl_get_drug_info counts a list left out of `sections`: `complete` when ChEMBL
+ * records no rows for it, `truncated` when it does. The instructions are the first
+ * thing a client reads about it, so they must not call both unknown (#72).
+ */
+describe('src/index.ts — server instructions', () => {
+  it('tells a left-out list that records nothing from one that was not read', async () => {
+    const { instructions } = (await loadIndex()).options;
+    expect(instructions).toContain(
+      'a list left out comes back empty with its count: truncated means ChEMBL holds rows that were not read, complete at 0 means it holds none, or for indications none at or above indication_phase_min when that is set',
+    );
+    expect(instructions).not.toContain('never read it as none');
   });
 });
 
