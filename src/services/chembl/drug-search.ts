@@ -8,6 +8,7 @@ import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { invalidParams, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { decodeCursor, encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { CHEMBL_ID } from './molecule-identifiers.js';
+import { normalizeSearchText } from './search-text.js';
 
 /** Canonical search filters and an optional continuation from the same search. */
 export interface DrugSearchOptions {
@@ -119,14 +120,19 @@ export const ONTOLOGY_ID = /^[A-Z][A-Z\d_-]*:\d+$/i;
 /** The `PREFIX_digits` form Open Targets and OLS IRIs give an ontology ID. ChEMBL stores none in that form. */
 const UNDERSCORE_ONTOLOGY_ID = /^([A-Za-z][A-Za-z\d-]*)_(\d+)$/;
 
+/** A MeSH ID in the CURIE (`MESH:D002289`) or underscore (`MESH_D002289`) form, in any case: ChEMBL's `mesh_id` holds the bare ID. */
+const MESH_CURIE = /^mesh[:_]([CD]\d{6,})$/i;
+
 /**
- * A disease query in the form ChEMBL records it: an underscore-form ontology ID
- * (`MONDO_0004979`) becomes `PREFIX:digits`, anything else is returned unchanged.
- * No MeSH heading or ontology term holds an underscore, so no title search loses
- * a match to the rewrite.
+ * A disease query in the form ChEMBL records it: a MeSH ID with its `MESH:` or
+ * `MESH_` prefix loses the prefix, an underscore-form ontology ID (`MONDO_0004979`)
+ * becomes `PREFIX:digits`, anything else is returned unchanged. No MeSH heading or
+ * ontology term holds an underscore, and a prefixed value that is no MeSH ID
+ * (`MESH:xyz`) is left for the title search, so no title search loses a match to the rewrite.
  */
 export function canonicalDiseaseQuery(query: string): string {
-  return query.replace(UNDERSCORE_ONTOLOGY_ID, '$1:$2');
+  const mesh = MESH_CURIE.exec(query);
+  return mesh ? (mesh[1] ?? query) : query.replace(UNDERSCORE_ONTOLOGY_ID, '$1:$2');
 }
 
 function unavailablePage() {
@@ -144,13 +150,15 @@ function readResult<T>(schema: z.ZodType<T>, body: unknown): T {
 /**
  * ChEMBL combines fields with AND, so a title query uses the union of two streams.
  * An ID query routes on its {@link canonicalDiseaseQuery} form, as the tool's
- * empty-page hint reads it.
+ * empty-page hint reads it. A title query is folded to ASCII punctuation here, not
+ * on the input, so the cursor key still carries the text as the caller sent it.
  */
 function diseaseFilters(raw: string): Params[] {
   const query = canonicalDiseaseQuery(raw);
   if (MESH_ID.test(query)) return [{ mesh_id__iexact: query }];
   if (ONTOLOGY_ID.test(query)) return [{ efo_id__iexact: query }];
-  return [{ mesh_heading__icontains: query }, { efo_term__icontains: query }];
+  const title = normalizeSearchText(query);
+  return [{ mesh_heading__icontains: title }, { efo_term__icontains: title }];
 }
 
 /**

@@ -232,6 +232,16 @@ export interface Warning {
   warning_year: number | null;
 }
 
+/** One member of a drug's family, as ChEMBL records it on that form's own molecule record. */
+export interface FamilyForm {
+  black_box_warning: boolean | null;
+  first_approval: number | null;
+  max_phase: number | null;
+  molecule_chembl_id: string;
+  pref_name: string | null;
+  withdrawn: boolean | null;
+}
+
 /**
  * Drug pharmacology for one molecule: its own record (phase and approval year
  * included), joined to the regulatory flags, mechanisms, indications, and warnings
@@ -243,6 +253,18 @@ export interface DrugInfo {
    * read carries one and the family read failed or was cut short.
    */
   black_box_warning: boolean | null;
+  /**
+   * Every form of the family, the queried one included: the parent first, then
+   * ascending ChEMBL ID. Present only when the caller asked for the forms; the
+   * four `family_forms*` keys come together.
+   */
+  family_forms?: FamilyForm[];
+  /** Why `family_forms` is `failed`; `null` otherwise. */
+  family_forms_failure?: ListFailure | null;
+  /** Retrieval state of `family_forms`: `failed` leaves the queried form alone in it. */
+  family_forms_status?: ListStatus;
+  /** The forms ChEMBL records for the family: the list length when `complete`, the upstream total when `truncated`, `null` when `failed`. */
+  family_forms_total_count?: number | null;
   /**
    * How the family's forms were read for `withdrawn` and `black_box_warning` —
    * `failed` means the queried form's own record answered alone. The tool reports

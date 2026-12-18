@@ -11,7 +11,14 @@
  * only its first 30000 hits — as totalCountCapped, and fails an unparseable
  * similarity or substructure SMILES as invalid_structure. An exact structure
  * search with no match returns an empty page whose notice says what ChEMBL holds
- * with the same connectivity, or that the lookup could not tell.
+ * with the same connectivity, or that the lookup could not tell. A zero-hit
+ * substructure search whose SMILES carries `/` or `\` bond-direction markers says
+ * ChEMBL's substructure search matches none and names the marker-free SMILES; the
+ * SMILES is sent unchanged. A canonical ChEMBL ID or an InChIKey query resolves to
+ * its one record whether or not max_phase_min is set, the filter checked on that
+ * record. molecule_chembl_ids reads a shortlist of IDs in one request (rows in the
+ * order given, not_found_ids and deferred_ids beside them), exclusive with query
+ * and structure.
  * @module mcp-server/tools/definitions/chembl-search-molecules
  */
 
@@ -19,9 +26,20 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { decodeCursor, encodeCursor, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { clampLimit, LIMIT_CEILING } from '@/mcp-server/input-normalization.js';
+import { count } from '@/mcp-server/count-noun.js';
+import {
+  clampLimit,
+  ID_LIST_CEILING,
+  LIMIT_CEILING,
+  optionalChemblIdListInput,
+} from '@/mcp-server/input-normalization.js';
 import { mdInline, mdNotice } from '@/mcp-server/markdown-text.js';
-import { getChemblService, SUBSTRUCTURE_SEARCH_CEILING } from '@/services/chembl/chembl-service.js';
+import {
+  getChemblService,
+  ID_LOOKUP_CAP,
+  passesMaxPhaseMin,
+  SUBSTRUCTURE_SEARCH_CEILING,
+} from '@/services/chembl/chembl-service.js';
 import type { ExactStructureMiss, MoleculePage, SearchType } from '@/services/chembl/types.js';
 
 /** The most molecules one call returns; a larger `limit` is served at this cap. */
@@ -40,6 +58,23 @@ const BROADEN_HINT: Record<SearchType, string> = {
   similarity: 'check the SMILES or lower the similarity threshold',
   substructure: 'check the SMILES or try a smaller substructure',
 };
+
+/**
+ * ChEMBL's substructure search matches nothing for a SMILES that fixes a double
+ * bond's E/Z geometry with `/` or `\` markers, though the same SMILES without
+ * them matches both isomers; `exact` and `similarity` read the markers fine.
+ */
+function bondMarkerNotice(
+  structure: string,
+  what: string,
+  maxPhaseMin: number | undefined,
+): string {
+  const markerFree = structure.replaceAll(/[/\\]/g, '');
+  const cause = `No compound matched ${what}. ChEMBL's substructure search returns no matches for a SMILES with E/Z bond-direction markers (/ or \\), even for a compound's own canonical SMILES: search "${markerFree}", the same SMILES without them, which matches both isomers.`;
+  return maxPhaseMin === undefined
+    ? cause
+    : `${cause} If that still finds nothing, retry without max_phase_min: it keeps only compounds whose recorded max clinical phase is at least ${maxPhaseMin}, and one with no recorded phase never passes.`;
+}
 
 /**
  * What an exact structure search tells a caller whose SMILES no compound has as its
@@ -71,6 +106,45 @@ function exactMissNotice(miss: ExactStructureMiss, maxPhaseMin: number | undefin
     case 'unresolved':
       return 'ChEMBL did not complete the check for other notations, so the compound may still be held under one, or the SMILES may be unreadable. Retry, or run search_type "similarity" with similarity_threshold 100: it finds a single-component compound in any notation of the same tautomer, beside any other compound sharing its fingerprint (compare each hit\'s canonical_smiles), can miss a salt or mixture, and fails a SMILES ChEMBL cannot read as invalid_structure.';
   }
+}
+
+/**
+ * The one notice for an ID-list lookup: the inputs the list mode does not read,
+ * the IDs ChEMBL holds no molecule for, the rows `max_phase_min` left out, and the
+ * IDs past the cap — undefined when there are none of these. `ctx.enrich.notice()`
+ * keeps only its last call, so every clause goes out together.
+ */
+function idListNotice(args: {
+  deferred: number;
+  found: number;
+  ignored: string[];
+  maxPhaseMin: number | undefined;
+  notFound: number;
+  phaseDropped: number;
+}): string | undefined {
+  const { deferred, found, ignored, maxPhaseMin, notFound, phaseDropped } = args;
+  const clauses: string[] = [];
+  if (ignored.length > 0) {
+    clauses.push(
+      `${ignored.join(', ')} ${ignored.length === 1 ? 'was' : 'were'} ignored: molecule_chembl_ids returns one row per ID found, in the order given, with no search mode or paging.`,
+    );
+  }
+  if (notFound > 0) {
+    clauses.push(
+      `No molecule record in ChEMBL for ${notFound} of ${count(found + notFound, 'ID')} looked up (not_found_ids) — molecule IDs come from the molecule_chembl_id or parent_molecule_chembl_id of chembl_search_molecules and chembl_get_bioactivities rows; a target, assay, or document ID matches none.`,
+    );
+  }
+  if (phaseDropped > 0) {
+    clauses.push(
+      `max_phase_min=${maxPhaseMin} left out ${phaseDropped} of the ${count(found, 'molecule')} found, each with a lower recorded max clinical phase or none, which never passes; they are not in not_found_ids.`,
+    );
+  }
+  if (deferred > 0) {
+    clauses.push(
+      `Not looked up: ${count(deferred, 'ID')} past the first ${ID_LOOKUP_CAP} distinct (deferred_ids) — call again with deferred_ids as molecule_chembl_ids.`,
+    );
+  }
+  return clauses.join(' ') || undefined;
 }
 
 const MoleculeSchema = z
@@ -141,27 +215,31 @@ const MoleculeSchema = z
 
 export const chemblSearchMolecules = tool('chembl_search_molecules', {
   title: 'chembl-search-molecules',
-  description:
-    "Discovery entry point for compounds. Find by name / ChEMBL ID / InChIKey with the default search_type=name (supply query), or run a structure search with search_type exact | similarity | substructure (supply structure as a SMILES). At least one of query or structure is required, and structure is required for the three structure modes. Returns ChEMBL ID, preferred name, canonical SMILES, formula, MW, AlogP, Lipinski violations, QED, max clinical phase, and the family parent_chembl_id on every row; only search_type=similarity adds a Tanimoto similarity percent. Chain molecule_chembl_id into chembl_get_bioactivities or chembl_get_drug_info. A salt often ranks ahead of its parent and carries a small share of the family's measurements, so check parent_chembl_id before chaining. A capped result carries nextCursor — pass it back as cursor with the same filters to read the next page.",
+  description: `Discovery entry point for compounds. Find by name / ChEMBL ID / InChIKey with the default search_type=name (supply query), run a structure search with search_type exact | similarity | substructure (supply structure as a SMILES), or read a shortlist of known molecule IDs in one call with molecule_chembl_ids (the first ${ID_LOOKUP_CAP} distinct are looked up, in the order given; the rest come back in deferred_ids and an ID with no molecule in not_found_ids). At least one of query, structure, or molecule_chembl_ids is required, structure is required for the three structure modes, and molecule_chembl_ids cannot be combined with query or structure. Returns ChEMBL ID, preferred name, canonical SMILES, formula, MW, AlogP, Lipinski violations, QED, max clinical phase, and the family parent_chembl_id on every row; only search_type=similarity adds a Tanimoto similarity percent. Chain molecule_chembl_id into chembl_get_bioactivities or chembl_get_drug_info. A salt often ranks ahead of its parent and carries a small share of the family's measurements, so check parent_chembl_id before chaining. A capped result carries nextCursor — pass it back as cursor with the same filters to read the next page.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: z
       .string()
       .optional()
       .describe(
-        'Search text for search_type=name — a drug name, ChEMBL ID, or InChIKey, e.g. "imatinib" or "CHEMBL25".',
+        'Search text for search_type=name — a drug name, ChEMBL ID, or InChIKey, e.g. "imatinib" or "CHEMBL25". A canonical uppercase ChEMBL ID or an InChIKey (any case) resolves to that one record, with or without max_phase_min; a lowercase ChEMBL ID is searched as a name.',
       ),
+    molecule_chembl_ids: optionalChemblIdListInput(
+      'Supply ChEMBL molecule IDs like CHEMBL25 — take them from the molecule_chembl_id or parent_molecule_chembl_id of chembl_search_molecules or chembl_get_bioactivities rows.',
+    ).describe(
+      `ChEMBL molecule IDs to read in one call, e.g. ["CHEMBL941", "CHEMBL553", "CHEMBL3353410"]: up to ${ID_LIST_CEILING}, any case; an empty list reads as omitted. The first ${ID_LOOKUP_CAP} distinct IDs are looked up and returned in the order given; the rest come back in deferred_ids and IDs with no molecule in not_found_ids. max_phase_min applies; search_type, similarity_threshold, limit, and cursor do not, and the notice names each one set. Cannot be combined with query or structure.`,
+    ),
     structure: z
       .string()
       .optional()
       .describe(
-        'SMILES string for structure search, e.g. "CC(=O)Oc1ccccc1C(=O)O". Required when search_type is exact/similarity/substructure.',
+        'SMILES string for structure search, e.g. "CC(=O)Oc1ccccc1C(=O)O". Required when search_type is exact/similarity/substructure. Sent to ChEMBL unchanged; for substructure, omit the / and \\ E/Z markers (ChEMBL matches none with them).',
       ),
     search_type: z
       .enum(['name', 'exact', 'similarity', 'substructure'])
       .default('name')
       .describe(
-        "name = text lookup (query); exact = matches ChEMBL's canonical SMILES, so a compound written another way misses, and the notice says what ChEMBL holds with the same connectivity; similarity = Tanimoto ≥ threshold; substructure = contains the structure. All structure modes need `structure`.",
+        "name = text lookup (query); exact = matches ChEMBL's canonical SMILES, so a compound written another way misses, and the notice says what ChEMBL holds with the same connectivity; similarity = Tanimoto ≥ threshold; substructure = contains the structure, but ChEMBL's substructure search matches nothing for a SMILES with E/Z bond-direction markers (/ or \\), so write the substructure without them (the notice gives the marker-free SMILES). All structure modes need `structure`.",
       ),
     similarity_threshold: z
       .number()
@@ -179,7 +257,7 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       .max(4)
       .optional()
       .describe(
-        'Restrict to compounds at or above this max clinical phase, e.g. 4 for drugs that reached approval, withdrawn ones included. Applies to every search_type; a compound with no recorded phase never passes, even at 0.',
+        'Restrict to compounds at or above this max clinical phase, e.g. 4 for drugs that reached approval, withdrawn ones included. Applies to every search_type, to a query that is a ChEMBL ID or InChIKey (checked on its one record), and to molecule_chembl_ids; a compound with no recorded phase never passes, even at 0.',
       ),
     limit: z
       .number()
@@ -205,6 +283,18 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       .describe(
         'Opaque token for the next page — pass it back as cursor with the same filters. Absent when this page is the last one.',
       ),
+    not_found_ids: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Present only when molecule_chembl_ids was supplied: IDs looked up that ChEMBL holds no molecule for — an unknown ID, or a target, assay, or document ID — in the order given. Empty when every ID looked up was found; a molecule that max_phase_min left out is not listed here.',
+      ),
+    deferred_ids: z
+      .array(z.string())
+      .optional()
+      .describe(
+        `Present only when molecule_chembl_ids was supplied: distinct IDs past the first ${ID_LOOKUP_CAP}, not looked up, in the order given — pass them as molecule_chembl_ids in another call. Empty when none.`,
+      ),
   }),
   enrichment: {
     totalCount: z
@@ -224,7 +314,7 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       .string()
       .optional()
       .describe(
-        'Guidance when nothing matched — echoes the query and max_phase_min and suggests how to broaden, or, for an exact structure search, names the compounds ChEMBL holds with the same connectivity or says why it could not tell — the disclosure that a limit above the maximum was served at the maximum, each input the chosen search_type ignored (query on a structure search, structure on a name search, a similarity_threshold other than 70 on any search but similarity), and, when totalCountCapped is true, why the total is a lower bound and how to narrow below it.',
+        'Guidance when nothing matched — echoes the query and max_phase_min and suggests how to broaden, or, for molecule_chembl_ids, the counts of IDs with no molecule, rows max_phase_min left out, and IDs deferred past the cap, and each input that list mode ignored, or, for an exact structure search, names the compounds ChEMBL holds with the same connectivity or says why it could not tell — the disclosure that a limit above the maximum was served at the maximum, each input the chosen search_type ignored (query on a structure search, structure on a name search, a similarity_threshold other than 70 on any search but similarity), and, when totalCountCapped is true, why the total is a lower bound and how to narrow below it.',
       ),
   },
   enrichmentTrailer: { notice: { render: mdNotice } },
@@ -247,9 +337,16 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
     {
       reason: 'missing_input',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'Neither query nor structure was supplied, or a structure search_type was chosen without a structure.',
+      when: 'None of query, structure, or molecule_chembl_ids was supplied, or a structure search_type was chosen without a structure.',
       recovery:
-        'Supply query for name/ID/InChIKey search, or structure (SMILES) with an appropriate search_type for structure search.',
+        'Supply query for name/ID/InChIKey search, structure (SMILES) with an appropriate search_type for structure search, or molecule_chembl_ids to read known molecule IDs.',
+    },
+    {
+      reason: 'conflicting_inputs',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'molecule_chembl_ids was supplied with query or structure.',
+      recovery:
+        'Send molecule_chembl_ids alone to read known molecule IDs, or drop it to search by query or structure.',
     },
   ],
 
@@ -258,6 +355,49 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
     const structure = input.structure?.trim() || undefined;
     const searchType: SearchType = input.search_type;
     const maxPhaseMin = input.max_phase_min;
+
+    // The schema has trimmed and uppercased every ID; an empty list reads as omitted.
+    const moleculeIds = input.molecule_chembl_ids;
+    if (moleculeIds && moleculeIds.length > 0) {
+      const conflicting = [query && 'query', structure && 'structure'].filter(Boolean);
+      if (conflicting.length > 0) {
+        throw ctx.fail(
+          'conflicting_inputs',
+          `molecule_chembl_ids cannot be combined with ${conflicting.join(' or ')}: it reads known molecule IDs, and ${conflicting.join(' and ')} searches for compounds.`,
+        );
+      }
+      const lookup = await getChemblService().getMolecules(moleculeIds, ctx);
+      const rows = lookup.items.filter((molecule) => passesMaxPhaseMin(molecule, maxPhaseMin));
+      // Each is a set input the list mode never reads; a default value reads as unset.
+      const ignored = [
+        input.search_type !== 'name' && 'search_type',
+        input.similarity_threshold !== DEFAULT_SIMILARITY_THRESHOLD && 'similarity_threshold',
+        input.limit !== undefined && 'limit',
+        input.cursor?.trim() && 'cursor',
+      ].filter((name): name is string => typeof name === 'string');
+      ctx.enrich.total(rows.length);
+      ctx.enrich({
+        totalCountCapped: false,
+        truncated: lookup.deferredIds.length > 0,
+        shown: rows.length,
+        cap: ID_LOOKUP_CAP,
+      });
+      const notice = idListNotice({
+        deferred: lookup.deferredIds.length,
+        found: lookup.items.length,
+        ignored,
+        maxPhaseMin,
+        notFound: lookup.notFoundIds.length,
+        phaseDropped: lookup.items.length - rows.length,
+      });
+      if (notice) ctx.enrich.notice(notice);
+      return {
+        molecules: rows,
+        not_found_ids: lookup.notFoundIds,
+        deferred_ids: lookup.deferredIds,
+      };
+    }
+
     const { limit, notice: limitNotice } = clampLimit(
       input.limit ?? getServerConfig().defaultLimit,
       MAX_LIMIT,
@@ -348,6 +488,14 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       }`;
     }
 
+    const markedSubstructure =
+      searchType === 'substructure' &&
+      offset === 0 &&
+      structure !== undefined &&
+      /[/\\]/.test(structure)
+        ? structure
+        : undefined;
+
     ctx.enrich.total(page.totalCount);
     ctx.enrich({ totalCountCapped: page.totalCountCapped });
     /**
@@ -363,10 +511,8 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       ctx.enrich.truncated({
         shown: page.items.length,
         cap: limit,
-        // A clamped limit is already the maximum, so the default "raise the cap" advice would not hold.
-        ...((limitNotice || ignored || ceiling) && {
-          guidance: [limitNotice, ignored, showing, ceiling].filter(Boolean).join(' '),
-        }),
+        // The framework default ("raise the cap") never names nextCursor and dead-ends at the maximum limit.
+        guidance: [limitNotice, ignored, showing, ceiling].filter(Boolean).join(' '),
       });
     } else {
       ctx.enrich({ truncated: false, shown: page.items.length, cap: limit });
@@ -390,6 +536,9 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
               ? ''
               : `, so max_phase_min=${maxPhaseMin} had nothing to filter`;
           tail = `No compound in ChEMBL has the canonical SMILES "${structure}"${unfiltered}. ${exactMissNotice(page.exactStructureMiss, maxPhaseMin)}`;
+        } else if (markedSubstructure !== undefined) {
+          const noMatch = bondMarkerNotice(markedSubstructure, what, maxPhaseMin);
+          tail = ceiling ? `${noMatch} ${ceiling}` : noMatch;
         } else {
           const noMatch =
             maxPhaseMin === undefined
@@ -414,8 +563,15 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
   },
 
   format: (result) => {
+    // Both lists are present together, and only for a molecule_chembl_ids lookup.
+    const idLists =
+      result.not_found_ids !== undefined && result.deferred_ids !== undefined
+        ? `Not found: ${mdInline(result.not_found_ids.join(', ') || 'none')}\nDeferred: ${mdInline(result.deferred_ids.join(', ') || 'none')}`
+        : undefined;
     if (result.molecules.length === 0) {
-      return [{ type: 'text', text: 'No matching compounds.' }];
+      return [
+        { type: 'text', text: ['No matching compounds.', idLists].filter(Boolean).join('\n\n') },
+      ];
     }
     /**
      * A structure is a code span sized to the value: SMILES syntax is Markdown
@@ -450,6 +606,7 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
         `More compounds remain — re-call with cursor="${result.nextCursor}" and the same filters for the next page.`,
       );
     }
+    if (idLists) lines.push(idLists);
     return [{ type: 'text', text: lines.join('\n\n') }];
   },
 });

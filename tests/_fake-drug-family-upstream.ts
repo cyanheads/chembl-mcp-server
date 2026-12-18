@@ -554,6 +554,77 @@ export const GEFITINIB: DrugFamilyCorpus = {
   warnings: [],
 };
 
+/**
+ * Osimertinib (CHEMBL3353410) as ChEMBL records it: seven forms, four of them with
+ * no preferred name, phase, or approval year, and the deuterated analog
+ * asandeutertinib (CHEMBL6068008) at phase 2 with no approval year.
+ */
+export const OSIMERTINIB: DrugFamilyCorpus = {
+  molecules: Object.fromEntries(
+    [
+      ['CHEMBL3353410', 'OSIMERTINIB', '4.0', 2015],
+      ['CHEMBL3545063', 'OSIMERTINIB MESYLATE', '4.0', 2015],
+      ['CHEMBL4472934', null, null, null],
+      ['CHEMBL4741340', null, null, null],
+      ['CHEMBL4754013', null, null, null],
+      ['CHEMBL4784911', null, null, null],
+      ['CHEMBL6068008', 'ASANDEUTERTINIB', '2.0', null],
+    ].map(([id, pref_name, max_phase, first_approval]) => [
+      id as string,
+      form(id as string, 'CHEMBL3353410', {
+        pref_name: pref_name as string | null,
+        max_phase: max_phase as string | null,
+        first_approval: first_approval as number | null,
+        withdrawn_flag: false,
+        black_box_warning: 0,
+      }),
+    ]),
+  ),
+  mechanisms: [
+    {
+      molecule_chembl_id: 'CHEMBL3353410',
+      parent_molecule_chembl_id: 'CHEMBL3353410',
+      target_chembl_id: 'CHEMBL203',
+      mechanism_of_action: 'Epidermal growth factor receptor erbB1 inhibitor',
+      action_type: 'INHIBITOR',
+    },
+  ],
+  indications: [
+    {
+      molecule_chembl_id: 'CHEMBL3353410',
+      parent_molecule_chembl_id: 'CHEMBL3353410',
+      mesh_id: 'D002289',
+      mesh_heading: 'Carcinoma, Non-Small-Cell Lung',
+      efo_id: 'EFO:0003060',
+      efo_term: 'non-small cell lung carcinoma',
+      max_phase_for_ind: '4.0',
+    },
+  ],
+  warnings: [],
+};
+
+/**
+ * A family whose parent (CHEMBL500) is not its lowest ID and whose IDs differ in
+ * length, so parent-first and numeric (not string) ordering are both observable.
+ */
+export const UNSORTED_FAMILY: DrugFamilyCorpus = {
+  molecules: Object.fromEntries(
+    ['CHEMBL500', 'CHEMBL10000', 'CHEMBL999', 'CHEMBL42'].map((id) => [
+      id,
+      form(id, 'CHEMBL500', {
+        pref_name: id === 'CHEMBL500' ? 'PARENT' : null,
+        max_phase: null,
+        first_approval: null,
+        withdrawn_flag: false,
+        black_box_warning: 0,
+      }),
+    ]),
+  ),
+  mechanisms: [],
+  indications: [],
+  warnings: [],
+};
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,

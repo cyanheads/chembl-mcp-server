@@ -17,7 +17,8 @@
  * For the concurrent spill walk a view page can also answer late (so requests
  * overlap and complete out of order), never answer, or answer with an HTTP error
  * status, and `traffic` counts the view requests in flight and records the order
- * they answered in. A page that has not answered when its request is aborted
+ * they answered in. The count request can answer late or never too, and
+ * `countTraffic` counts it the same way. A page that has not answered when its request is aborted
  * rejects with the signal's reason, as real `fetch` does.
  * @module tests/_fake-activity-upstream
  */
@@ -43,6 +44,10 @@ export function corpusTraffic(): CorpusTraffic {
 }
 
 export interface ActivityCorpusOptions {
+  /** Milliseconds before the count request answers. Defaults to none. */
+  countLatencyMs?: number;
+  /** Counters this corpus updates as it serves the count request, apart from the view's. */
+  countTraffic?: CorpusTraffic;
   /**
    * Answer the view page at `offset` with HTTP `status` instead of its rows: its
    * first `times` answers, or every answer when `times` is omitted.
@@ -189,9 +194,14 @@ export function activityCorpus(
     if (order.length === 0) {
       const count = () =>
         jsonResponse({ activities: [], page_meta: { total_count: honest, next: null } });
-      return opts.stallCount
-        ? deliver(count, 0, 0, true, init?.signal ?? undefined, undefined)
-        : Promise.resolve(count());
+      return deliver(
+        count,
+        0,
+        opts.countLatencyMs ?? 0,
+        opts.stallCount ?? false,
+        init?.signal ?? undefined,
+        opts.countTraffic,
+      );
     }
     const unreadable = order.find((key) => !ORDER_KEY.test(key));
     if (unreadable !== undefined) {

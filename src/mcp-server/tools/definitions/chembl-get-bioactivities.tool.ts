@@ -10,10 +10,11 @@
  * bounded by the CHEMBL_MAX_SPILL_ROWS cap and the CHEMBL_SPILL_DEADLINE_MS time
  * budget over a concurrent page walk, and reporting a table either bound cut short
  * as truncated, naming the bound, rather than as the complete set. Without a
- * `canvas_id`, a canvas is minted only when the view spills; with one, the view's
+ * `canvas_id`, a canvas is minted only when the view spills; with one, the call's
  * table is re-staged with the current result even when it fits inline, and a spill
- * onto it stages under a per-call table that replaces the view's table only once
- * the spill succeeds.
+ * onto it stages under a per-call table that replaces the call's table only once
+ * the spill succeeds. The call's table is the view's default, or the `table_name`
+ * the caller chose so several cohorts coexist on one canvas.
  * `limit` bounds the rows returned inline on every branch — spilled, fit inline,
  * or canvas disabled. With nothing staged, a `cursor` / `nextCursor` pair walks
  * the view a page at a time; a cursor page is served inline and never stages,
@@ -23,6 +24,7 @@
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import {
+  assertValidIdentifier,
   type CanvasInstance,
   type ColumnType,
   type DataCanvas,
@@ -46,6 +48,7 @@ import { getCanvas } from '@/services/canvas-accessor.js';
 import {
   CALL_DEADLINE_MS,
   CallDeadline,
+  type ChemblService,
   getChemblService,
 } from '@/services/chembl/chembl-service.js';
 import type {
@@ -62,30 +65,35 @@ type TruncatedBy = 'row_cap' | 'time_budget';
 const MAX_LIMIT = 1000;
 
 /**
- * Everything that differs between the two potency views: the canvas table each
- * stages to, a worked SQL starter (potency aggregates only mean something on
- * ranked rows), and the filters that actually narrow it (`pchembl_value_min` is
- * potency_ranked-only — on null_potency it is a `contradictory_potency_filter`).
+ * Everything that differs between the two potency views: the default canvas table
+ * each stages to (a `table_name` stages a call's view under a name of the
+ * caller's instead), a worked SQL starter over whichever table the call staged
+ * (potency aggregates only mean something on ranked rows), and the filters that
+ * actually narrow it (`pchembl_value_min` is potency_ranked-only — on
+ * null_potency it is a `contradictory_potency_filter`).
  *
- * The tables are distinct because the views partition the match set exactly, so
- * they stage side by side: run both against one canvas_id and a UNION ALL over
- * the pair reconstructs the honest full rowset in SQL — without ever putting the
- * unrankable rows at the head of a potency-ranked stream.
+ * The default tables are distinct because the views partition the match set
+ * exactly, so they stage side by side: run both against one canvas_id and a UNION
+ * ALL over the pair reconstructs the honest full rowset in SQL — without ever
+ * putting the unrankable rows at the head of a potency-ranked stream.
  */
 const VIEW = {
   potency_ranked: {
     table: 'bioactivities',
-    sqlExample:
-      'SELECT parent_molecule_chembl_id, MEDIAN(pchembl_value) AS med FROM bioactivities WHERE potential_duplicate IS NOT TRUE GROUP BY 1 ORDER BY 2 DESC',
+    sqlExample: (table: string) =>
+      `SELECT parent_molecule_chembl_id, MEDIAN(pchembl_value) AS med FROM ${table} WHERE potential_duplicate IS NOT TRUE GROUP BY 1 ORDER BY 2 DESC`,
     narrowWith: 'standard_type or pchembl_value_min',
   },
   null_potency: {
     table: 'bioactivities_null_potency',
-    sqlExample:
-      'SELECT standard_type, standard_relation, COUNT(*) FROM bioactivities_null_potency GROUP BY 1, 2 ORDER BY 3 DESC',
+    sqlExample: (table: string) =>
+      `SELECT standard_type, standard_relation, COUNT(*) FROM ${table} GROUP BY 1, 2 ORDER BY 3 DESC`,
     narrowWith: 'standard_type or assay_type',
   },
-} as const satisfies Record<PotencyView, { table: string; sqlExample: string; narrowWith: string }>;
+} as const satisfies Record<
+  PotencyView,
+  { table: string; sqlExample: (table: string) => string; narrowWith: string }
+>;
 
 const ActivitySchema = z
   .object({
@@ -286,6 +294,68 @@ function mintOnSpill(
 }
 
 /**
+ * A page walk with the honest total count (`countActivities`) in flight beside its
+ * first page, on one call deadline. `rows` yields the walk's rows only once the
+ * count has answered, so a failed or hung count fails the call before any row
+ * reaches the consumer (a spill has minted no canvas and staged nothing by then).
+ * Page 0 starts with the count rather than after it. A zero count cancels page 0
+ * and ends `rows` empty; a failed count (the count's own error) or a failed page 0
+ * cancels the other request, and nothing outlives the generator.
+ *
+ * `total()` reads the count once `rows` has run: `undefined` when none was
+ * requested (`withCount` false: a `pchembl_value_min` floor makes the view total
+ * the honest total, so the walk's own first page carries it). Both requests are
+ * sent when the generator is first pulled, never before.
+ * @param walkOf Opens the walk; the signal it receives, when given, cancels the walk's requests.
+ */
+function walkBesideCount(args: {
+  ctx: Context;
+  deadline: CallDeadline;
+  filters: GetActivitiesOptions;
+  service: ChemblService;
+  walkOf: (signal?: AbortSignal) => AsyncGenerator<Activity>;
+  withCount: boolean;
+}): { rows: AsyncGenerator<Activity>; total: () => number | undefined } {
+  const { ctx, deadline, filters, service, walkOf, withCount } = args;
+  let total: number | undefined;
+  async function* rows(): AsyncGenerator<Activity> {
+    if (!withCount) {
+      yield* walkOf();
+      return;
+    }
+    const cancel = new AbortController();
+    const signal = AbortSignal.any([ctx.signal, cancel.signal]);
+    const walk = walkOf(signal);
+    const count = service.countActivities(filters, ctx, deadline, signal);
+    try {
+      let first: IteratorResult<Activity>;
+      try {
+        [first] = await Promise.all([
+          walk.next(),
+          count.then((answer) => {
+            total = answer;
+            // Nothing is left to fetch: stop page 0 now rather than when it lands.
+            if (answer === 0) cancel.abort();
+          }),
+        ]);
+      } catch (error) {
+        cancel.abort();
+        // The zero count's own cancellation of page 0 is the call's answer, not its failure.
+        if (total === 0 && !ctx.signal.aborted) return;
+        throw error;
+      }
+      if (total === 0 || first.done) return;
+      yield first.value;
+      yield* walk;
+    } finally {
+      cancel.abort();
+      await walk.return(undefined);
+    }
+  }
+  return { rows: rows(), total: () => total };
+}
+
+/**
  * The write still running onto each supplied canvas's view table, keyed by canvas
  * and table. Two writers replace that table: a spill's swap of its staging table
  * in ({@link promoteStaged}), and an inline fit or zero match re-staging it with
@@ -393,9 +463,11 @@ function loosenFilters(filters: GetActivitiesOptions): string {
  * context. Returns undefined when there is nothing worth saying (fit inline with
  * nothing staged, limit held nothing back, whole match set in view).
  *
- * `stagedRows` is the row count registered on the view's table, or null when
- * nothing was staged; a non-null count without `spilled` is an inline fit
- * re-staged on a supplied canvas. `truncatedBy` names the bound that left rows of
+ * `staged` names the table the call registered and its row count, or is null when
+ * nothing was staged; a `staged` without `spilled` is an inline fit re-staged on a
+ * supplied canvas, and `replacesTable` says a spill landed on a supplied canvas,
+ * whose earlier table of that name it replaced. The table is the view's default
+ * or the caller's `table_name`. `truncatedBy` names the bound that left rows of
  * the view out of what the walk fetched (`fetchedRows`), or is null when no bound
  * did: the walk reached the view's end, or ended on a short page before the
  * reported total. `page` is set on the inline-page branch —
@@ -412,7 +484,7 @@ function buildNotice(args: {
   totalCount: number;
   viewTotal: number;
   spilled: boolean;
-  stagedRows: number | null;
+  staged: { table: string; rows: number; replacesTable?: boolean } | null;
   fetchedRows: number;
   truncatedBy: TruncatedBy | null;
   rowCap: number;
@@ -431,7 +503,7 @@ function buildNotice(args: {
     totalCount,
     viewTotal,
     spilled,
-    stagedRows,
+    staged,
     fetchedRows,
     truncatedBy,
     rowCap,
@@ -440,9 +512,9 @@ function buildNotice(args: {
     canvasId,
     page,
   } = args;
+  const stagedRows = staged?.rows ?? null;
   const nullView = view === 'null_potency';
   const otherView: PotencyView = nullView ? 'potency_ranked' : 'null_potency';
-  const table = VIEW[view].table;
 
   if (previewCount === 0) {
     // A paged call that runs off the end matched fine — saying otherwise would
@@ -452,7 +524,7 @@ function buildNotice(args: {
     }
     const variantHint =
       filters.variant?.kind === 'mutation'
-        ? ' variant must equal a recorded variant string whole, case-insensitively, in the order ChEMBL records it: "L858R,T790M" matches its rows, while "T790M,L858R" and a lone "L858R" do not. Re-call without variant and read assay_variant_mutation on the rows for the recorded strings.'
+        ? ' variant must equal a recorded variant string whole, case-insensitively, in the order ChEMBL records it: "L858R,T790M" matches its rows, while "T790M,L858R" and a lone "L858R" do not. Re-call without variant and read assay_variant_mutation on the rows for the recorded strings. For measurements with no recorded variant, use variant: "wild_type".'
         : '';
     const familyHint =
       filters.molecule?.scope === 'form'
@@ -467,9 +539,9 @@ function buildNotice(args: {
           ? `Every one of the ${totalCount} matching measurements carries a derivable pchembl_value, so the null_potency view is empty. The default potency_view: "potency_ranked" holds all ${totalCount}.`
           : `All ${totalCount} matching measurements lack a derivable pchembl_value, so none appear in this potency-ranked view — the measurements exist but report no comparable potency. Re-call with potency_view: "null_potency" to retrieve them.`;
     // A supplied canvas_id still had the view re-staged, so an earlier query's rows cannot pass for this one's.
-    return stagedRows === null
+    return staged === null
       ? empty
-      : `${empty} Table "${table}" on canvas ${canvasId} now holds 0 rows, replacing what an earlier query staged there.`;
+      : `${empty} Table "${staged.table}" on canvas ${canvasId} now holds 0 rows, replacing what an earlier query staged there.`;
   }
 
   /**
@@ -492,7 +564,6 @@ function buildNotice(args: {
       : truncatedBy === 'time_budget'
         ? ` Cut short: the staged table holds ${stagedRows} of the ${viewTotal} rows in this view — the time budget (CHEMBL_SPILL_DEADLINE_MS=${deadlineMs}) ended the page walk, so it is not the complete view. Re-call to retry, narrow with ${narrowWith}, or read SQL aggregates over it as a bounded sample.`
         : '';
-  const sqlGuide = `List its columns with chembl_dataframe_describe, then SQL the staged set with chembl_dataframe_query — e.g. ${VIEW[view].sqlExample}.`;
 
   /**
    * Which rows of the view an unstaged page holds, starting at `offset`, and the
@@ -510,11 +581,15 @@ function buildNotice(args: {
         }`;
   };
 
-  if (spilled) {
-    return `${stagedRows} measurements staged as table "${table}" on canvas ${canvasId}. ${sqlGuide}${capNote}${crossRef}`;
-  }
-
-  if (stagedRows !== null) {
+  if (staged) {
+    const { table, rows: stagedRows } = staged;
+    const sqlGuide = `List its columns with chembl_dataframe_describe, then SQL the staged set with chembl_dataframe_query — e.g. ${VIEW[view].sqlExample(table)}.`;
+    if (spilled) {
+      const replaced = staged.replacesTable
+        ? ', replacing whatever an earlier query staged under that name'
+        : '';
+      return `${stagedRows} measurements staged as table "${table}" on canvas ${canvasId}${replaced}. ${sqlGuide}${capNote}${crossRef}`;
+    }
     // An inline fit re-staged on the supplied canvas: rows past `limit` are on the table it staged.
     const shown =
       previewCount < viewTotal
@@ -555,17 +630,24 @@ function buildNotice(args: {
   return `${bound}${shown}${crossRef}`.trim() || undefined;
 }
 
+const WILD_TYPE_SPELLING = /^(?:wild[\s_-]*type|wt)$/i;
+
 /**
- * Parse the `variant` input. Blank reads as omitted, and "wild_type" in any case
- * selects the rows that record no variant. Any other value is matched whole, so the
- * whitespace beside a "," or "/" separator is dropped to meet ChEMBL's recorded
- * form ("l858r , T790M" → "l858r,T790M"); splitting on the separator keeps that
- * linear in the input length, where a `\s*[,/]\s*` replace rescans whitespace runs.
+ * Parse the `variant` input. Blank reads as omitted, and a spelling of wild type
+ * selects the rows that record no variant: "wild type", "wild-type", "wild_type",
+ * "wildtype", or "wt", in any case, with a run of whitespace, hyphens, or
+ * underscores between "wild" and "type" read as one separator. ChEMBL records none
+ * of those spellings as a variant, so the reading cannot shadow a recorded value.
+ * Any other value is matched whole, so the whitespace beside a "," or "/"
+ * separator is dropped to meet ChEMBL's recorded form ("l858r , T790M" →
+ * "l858r,T790M"); splitting on the separator keeps that linear in the input
+ * length, where a `\s*[,/]\s*` replace rescans whitespace runs. The wild-type
+ * pattern is anchored and has one quantifier, so a miss costs one backtracking pass.
  */
 function parseVariant(raw: string | undefined): VariantFilter | undefined {
   const value = raw?.trim();
   if (!value) return;
-  if (value.toLowerCase() === 'wild_type') return { kind: 'wild_type' };
+  if (WILD_TYPE_SPELLING.test(value)) return { kind: 'wild_type' };
   const mutation = value
     .split(/([,/])/)
     .map((part) => part.trim())
@@ -573,10 +655,28 @@ function parseVariant(raw: string | undefined): VariantFilter | undefined {
   return { kind: 'mutation', mutation };
 }
 
+/**
+ * Why the canvas refuses `name` as a table name, or undefined when it accepts it.
+ * The rule is the canvas's own (`assertValidIdentifier`), so what this accepts is
+ * what `registerTable` accepts. The caller re-raises a refusal under this tool's
+ * contract: the framework's error carries the offending value, which a caller can
+ * make 80,000 characters long.
+ */
+function tableNameRefusal(name: string): 'identifier_shape' | 'identifier_reserved' | undefined {
+  try {
+    assertValidIdentifier(name, 'table');
+  } catch (error) {
+    const reason = error instanceof McpError ? error.data?.reason : undefined;
+    if (reason === 'identifier_shape' || reason === 'identifier_reserved') return reason;
+    throw error;
+  }
+  return undefined;
+}
+
 export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
   title: 'chembl-get-bioactivities',
   description:
-    'Read measurements for a molecule, target, assay, or source document. Supply at least one of molecule_chembl_id (from chembl_search_molecules), target_chembl_id (from chembl_search_targets), assay_chembl_id (from chembl_get_assay or an activity row), or document_chembl_id (from chembl_get_documents, chembl_get_assay, or an activity row). Every supplied ID narrows the same query: a molecule and target read that compound–target pair, and a molecule and document read that compound within one source. A drug\'s measurements are often split across its salts and other alternate forms, so molecule_chembl_id reads that one form unless include_alternate_forms widens it to the whole family under its parent (a salt\'s ID included), every view, page, and spill reading the same family. Filter by standard_type (IC50/Ki/EC50/…), minimum potency pchembl_value_min, assay_type, organism, and variant (wild type, or one recorded mutant such as "T315I"). Each row carries its activity_comment and data_validity_comment, its assay variant, its source document for citation, its family parent_molecule_chembl_id (merge a drug with its salts on it), ChEMBL\'s potential_duplicate flag for repeat citations, and its assay format (bao_label). Not every measurement has a derivable pchembl_value, so potency_view picks which side of that split you get: the default "potency_ranked" returns the measurements that have one, most potent first (ChEMBL sorts the rest first otherwise, which is why they are not merged), and "null_potency" returns exactly the measurements that have none. totalCount is the honest full match count across both views either way. Mixing measurement types (IC50 vs Ki) is a scientific error — set standard_type to compare like with like. A popular target carries tens of thousands of rows: results spill to a DataCanvas table (call chembl_dataframe_describe for its columns, then chembl_dataframe_query for honest aggregates across the staged set), while an inline preview answers the immediate question. Each view stages its own table (bioactivities / bioactivities_null_potency), so running both against one canvas_id lets a UNION ALL rebuild the full set. A canvas is minted only when a view spills; pass its canvas_id back and every later non-cursor call re-stages the table of its view with its own rows, even when they fit inline or none match, so a successful call never leaves rows from an earlier query in it, and a spill that fails or is cancelled leaves the earlier table in place. The spill is bounded by a row cap (CHEMBL_MAX_SPILL_ROWS) and a time budget (CHEMBL_SPILL_DEADLINE_MS); when either stops it short of the view, truncated is true, truncated_by names the bound, and the table is a bounded slice, not the complete view. The inline rows are always capped at limit, so compare that against totalCount before treating them as the whole answer. Spilling needs the canvas, which is on unless the server sets CANVAS_PROVIDER_TYPE=none. Whenever a call stages nothing and rows remain past this page — the canvas is off, or the view fit inline with no canvas_id — nextCursor continues the view: pass it back as cursor, with the same filters and potency_view, for the next page. A cursor page is always returned inline and never staged, canvas or not.',
+    'Read measurements for a molecule, target, assay, or source document. Supply at least one of molecule_chembl_id (from chembl_search_molecules), target_chembl_id (from chembl_search_targets), assay_chembl_id (from chembl_get_assay or an activity row), or document_chembl_id (from chembl_get_documents, chembl_get_assay, or an activity row). Every supplied ID narrows the same query: a molecule and target read that compound–target pair, and a molecule and document read that compound within one source. A drug\'s measurements are often split across its salts and other alternate forms, so molecule_chembl_id reads that one form unless include_alternate_forms widens it to the whole family under its parent (a salt\'s ID included), every view, page, and spill reading the same family. Filter by standard_type (IC50/Ki/EC50/…), minimum potency pchembl_value_min, assay_type, organism, and variant (wild type, or one recorded mutant such as "T315I"). Each row carries its activity_comment and data_validity_comment, its assay variant, its source document for citation, its family parent_molecule_chembl_id (merge a drug with its salts on it), ChEMBL\'s potential_duplicate flag for repeat citations, and its assay format (bao_label). Not every measurement has a derivable pchembl_value, so potency_view picks which side of that split you get: the default "potency_ranked" returns the measurements that have one, most potent first (ChEMBL sorts the rest first otherwise, which is why they are not merged), and "null_potency" returns exactly the measurements that have none. totalCount is the honest full match count across both views either way. Mixing measurement types (IC50 vs Ki) is a scientific error — set standard_type to compare like with like. A popular target carries tens of thousands of rows: results spill to a DataCanvas table (call chembl_dataframe_describe for its columns, then chembl_dataframe_query for honest aggregates across the staged set), while an inline preview answers the immediate question. Each view stages its own table by default (bioactivities / bioactivities_null_potency), so running both against one canvas_id lets a UNION ALL rebuild the full set; set table_name to stage a call under a name of your own instead, so cohorts from several calls (JAK1 vs JAK2, wild type vs a mutant, IC50 vs Ki) stay side by side on one canvas_id for a JOIN in chembl_dataframe_query. A canvas is minted only when a view spills; pass its canvas_id back and every later non-cursor call re-stages its table (table_name, else its view\'s default) with its own rows, even when they fit inline or none match, so a successful call never leaves rows from an earlier query under that name, and a spill that fails or is cancelled leaves the earlier table in place. The spill is bounded by a row cap (CHEMBL_MAX_SPILL_ROWS) and a time budget (CHEMBL_SPILL_DEADLINE_MS); when either stops it short of the view, truncated is true, truncated_by names the bound, and the table is a bounded slice, not the complete view. The inline rows are always capped at limit, so compare that against totalCount before treating them as the whole answer. Spilling needs the canvas, which is on unless the server sets CANVAS_PROVIDER_TYPE=none. Whenever a call stages nothing and rows remain past this page — the canvas is off, or the view fit inline with no canvas_id — nextCursor continues the view: pass it back as cursor, with the same filters and potency_view, for the next page. A cursor page is always returned inline and never staged, canvas or not.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     molecule_chembl_id: optionalMoleculeRefInput.describe(
@@ -641,7 +741,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
       .string()
       .optional()
       .describe(
-        'Restrict to one assay variant of the target. "wild_type" keeps the measurements that record no variant. Any other value keeps those whose recorded assay_variant_mutation equals it whole, case-insensitively, with spaces beside "," or "/" ignored: a substitution ("T315I"), a deletion ("F508del"), a multi-mutant in the order ChEMBL records it ("L858R,T790M"; "T790M,L858R" matches nothing, and "L858R" alone matches only the single mutant), or "UNDEFINED MUTATION" for an unspecified mutant. Read assay_variant_mutation on unfiltered rows for the recorded strings.',
+        'Restrict to one assay variant of the target. "wild_type" keeps the measurements that record no variant; "wild type", "wild-type", "wildtype", and "wt" read the same, in any case. Any other value keeps those whose recorded assay_variant_mutation equals it whole, case-insensitively, with spaces beside "," or "/" ignored: a substitution ("T315I"), a deletion ("F508del"), a multi-mutant in the order ChEMBL records it ("L858R,T790M"; "T790M,L858R" matches nothing, and "L858R" alone matches only the single mutant), or "UNDEFINED MUTATION" for an unspecified mutant. Read assay_variant_mutation on unfiltered rows for the recorded strings.',
       ),
     limit: z
       .number()
@@ -653,8 +753,14 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
         'Maximum rows in the inline preview or cursor page, up to 1000 — a larger value is served at 1000, with a notice saying so. Defaults to the server default (25). With the canvas enabled, a view that spills still stages in full whatever the limit; when a call stages nothing, nextCursor reaches the rows past limit.',
       ),
     canvas_id: optionalCanvasIdInput.describe(
-      "Optional canvas ID from a prior call to reuse the same canvas. With it, the call re-stages the selected potency_view's table with this call's rows whether they spill, fit inline, or are empty, so a second query of the SAME view REPLACES (overwrites) its prior rows once it succeeds — it does not append, and a spill that fails or is cancelled leaves them — while the other view's table is left intact, which is what lets both coexist on one canvas. Omit it and a fresh canvas is minted only if the view spills. Left untouched on a cursor page, which never stages.",
+      "Optional canvas ID from a prior call to reuse the same canvas. With it, the call re-stages its table (table_name, else the selected potency_view's default) with this call's rows whether they spill, fit inline, or are empty, so a second query into the SAME table name REPLACES (overwrites) its prior rows once it succeeds — it does not append, and a spill that fails or is cancelled leaves them — while every table under another name is left intact, which is what lets both views, or several named cohorts, coexist on one canvas. Omit it and a fresh canvas is minted only if the view spills. Left untouched on a cursor page, which never stages.",
     ),
+    table_name: z
+      .string()
+      .optional()
+      .describe(
+        'Name to stage this call\'s table under, so cohorts from several calls sit side by side on one canvas_id and chembl_dataframe_query can JOIN them (e.g. "jak1_ic50" and "jak2_ic50" for two targets). Letters, digits, and underscores, starting with a letter or underscore, up to 63 characters, not a SQL keyword; trimmed and lowercased ("Jak1" stages "jak1"). A table already holding that name on the canvas, another cohort\'s or the default of either view, is replaced when the call succeeds. Omit it (or leave it blank) to stage "bioactivities" for potency_ranked and "bioactivities_null_potency" for null_potency. Ignored on a cursor page, which never stages.',
+      ),
     cursor: z
       .string()
       .optional()
@@ -693,7 +799,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
       .string()
       .nullable()
       .describe(
-        'Canvas table name holding the staged rowset, and the FROM target for chembl_dataframe_query SQL — "bioactivities" for potency_ranked, "bioactivities_null_potency" for null_potency. Null when nothing was staged.',
+        'Canvas table name holding the staged rowset, and the FROM target for chembl_dataframe_query SQL — the table_name the call supplied (trimmed and lowercased), else "bioactivities" for potency_ranked and "bioactivities_null_potency" for null_potency. Null when nothing was staged.',
       ),
     staged_row_count: z
       .number()
@@ -806,11 +912,25 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
         'Drop pchembl_value_min to browse the null-potency measurements, or leave potency_view at "potency_ranked" to apply the potency floor.',
     },
     {
+      reason: 'identifier_shape',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'table_name, trimmed and lowercased, is not 1 to 63 letters, digits, or underscores starting with a letter or underscore.',
+      recovery:
+        'Pass a table_name of letters, digits, and underscores that starts with a letter or underscore and is 63 characters or fewer, e.g. "jak1_ic50", or omit it to stage under the default table name.',
+    },
+    {
+      reason: 'identifier_reserved',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'table_name is a reserved SQL keyword, which no canvas table can carry.',
+      recovery:
+        'Pass a table_name that is not a SQL keyword, e.g. prefix it with the target or cohort ("jak1_select"), or omit it to stage under the default table name.',
+    },
+    {
       reason: 'canvas_capacity_exhausted',
       code: JsonRpcErrorCode.RateLimited,
       when: 'The view spilled with no canvas_id supplied, and the tenant already holds as many canvases as CANVAS_MAX_CANVASES_PER_TENANT allows, so none could be minted to stage it.',
       recovery:
-        'Pass a canvas_id from an earlier chembl_get_bioactivities response to stage on that canvas (replacing its table for the same potency_view), narrow the filters until the view fits inline (an inline fit needs no canvas), or retry once idle canvases expire.',
+        'Pass a canvas_id from an earlier chembl_get_bioactivities response to stage on that canvas (replacing its table for the same potency_view, or the one table_name names), narrow the filters until the view fits inline (an inline fit needs no canvas), or retry once idle canvases expire.',
       retryable: true,
     },
   ],
@@ -864,6 +984,28 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
      */
     const cursor = input.cursor?.trim() || undefined;
     const cursorOffset = cursor ? decodeCursor(cursor, ctx).offset : undefined;
+    /**
+     * Trimmed and lowercased (DuckDB reads `Jak1` and `jak1` as one table), blank
+     * read as omitted, and checked here, ahead of every upstream request. A cursor
+     * page stages nothing, so it ignores the name whatever it holds.
+     */
+    const requestedTable =
+      cursorOffset === undefined ? input.table_name?.trim().toLowerCase() || undefined : undefined;
+    const refusal = requestedTable === undefined ? undefined : tableNameRefusal(requestedTable);
+    if (refusal === 'identifier_shape') {
+      throw ctx.fail(
+        'identifier_shape',
+        'table_name must be 1 to 63 letters, digits, or underscores, starting with a letter or underscore.',
+      );
+    }
+    if (refusal === 'identifier_reserved') {
+      throw ctx.fail(
+        'identifier_reserved',
+        `table_name "${requestedTable}" is a reserved SQL keyword, so no table can carry it.`,
+      );
+    }
+    // Every write of this call's rows to the canvas ends up in this table.
+    const tableName = requestedTable ?? VIEW[view].table;
 
     const config = getServerConfig();
     const { limit, notice: limitNotice } = clampLimit(
@@ -941,29 +1083,39 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
       potencyView: view,
     };
 
-    // Two-phase (#3): totalCount is the honest full match count from a separate
-    // count call (no pchembl_value presence filter), so it spans both views; the
-    // preview/spill stream carries the presence filter for the selected view.
-    // viewTotal is that view's own upstream count — equal to totalCount only when
-    // the split excluded nothing (e.g. a pchembl_value_min floor already had).
-    const totalCount = await service.countActivities(filters, ctx, deadline);
     /**
-     * standard_type stays an exact match: ChEMBL records distinct types that differ
-     * only by case (Kd / KD), so matching case-insensitively would change answers
-     * that are right as sent. When nothing matched, one best-effort lookup names a
-     * case variant ChEMBL records under the same filters, for the notice.
+     * Two-phase (#3): totalCount is the honest full match count from a separate
+     * count call (no pchembl_value presence filter), so it spans both views; the
+     * preview/spill stream carries the presence filter for the selected view.
+     * viewTotal is that view's own upstream count. The count runs beside the walk's
+     * first page ({@link walkBesideCount}). Under a pchembl_value_min floor it is not
+     * sent: the floor already excludes every null pchembl_value, so the view holds
+     * every match and the view total is the honest total.
      */
-    const recordedType =
-      totalCount === 0 && standardType
-        ? await service.findStandardTypeSpelling(filters, ctx, deadline)
-        : null;
-    const typeVariant =
-      standardType && recordedType
-        ? { requested: standardType, recorded: recordedType }
-        : undefined;
+    const withCount = input.pchembl_value_min === undefined;
     let viewTotal = 0;
     const onViewTotal = (total: number) => {
       viewTotal = total;
+    };
+    /**
+     * The honest total once the walk has run, and the notice's case variant of
+     * standard_type. standard_type stays an exact match: ChEMBL records distinct
+     * types that differ only by case (Kd / KD), so matching case-insensitively
+     * would change answers that are right as sent. When nothing matched, one
+     * best-effort lookup names a case variant ChEMBL records under the same
+     * filters.
+     */
+    const settleTotal = async (counted: number | undefined) => {
+      const totalCount = counted ?? viewTotal;
+      const recordedType =
+        totalCount === 0 && standardType
+          ? await service.findStandardTypeSpelling(filters, ctx, deadline)
+          : null;
+      const typeVariant =
+        standardType && recordedType
+          ? { requested: standardType, recorded: recordedType }
+          : undefined;
+      return { totalCount, typeVariant };
     };
 
     /**
@@ -991,15 +1143,26 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
        */
       const offset = cursorOffset ?? 0;
       const preview: Activity[] = [];
-      for await (const row of service.streamActivities(
-        { ...filters, offset, pageSize: limit },
+      const walk = walkBesideCount({
         ctx,
-        onViewTotal,
         deadline,
-      )) {
+        filters,
+        service,
+        walkOf: (signal) =>
+          service.streamActivities(
+            { ...filters, offset, pageSize: limit },
+            ctx,
+            onViewTotal,
+            deadline,
+            signal,
+          ),
+        withCount,
+      });
+      for await (const row of walk.rows) {
         preview.push(row);
         if (preview.length >= limit) break;
       }
+      const { totalCount, typeVariant } = await settleTotal(walk.total());
       /**
        * The view's own total decides whether rows remain. Omitted — never `null`
        * or `''` — on the last page, per the MCP pagination contract; an empty page
@@ -1015,7 +1178,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
         totalCount,
         viewTotal,
         spilled: false,
-        stagedRows: null,
+        staged: null,
         fetchedRows: preview.length,
         truncatedBy: null,
         rowCap: config.maxSpillRows,
@@ -1070,18 +1233,17 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
             }),
           )
         : await canvas.acquire(input.canvas_id, ctx);
-    // Every write of this call's rows to the canvas ends up in this table.
-    const tableName = VIEW[view].table;
     /**
-     * A supplied canvas holds this view's table from an earlier call, so its spill
-     * registers under a name of its own and replaces the table only once it
-     * succeeds (#28). A minted canvas holds no earlier table and spills straight to
-     * the view's name.
+     * A supplied canvas may hold a table under this name from an earlier call, so
+     * its spill registers under a name of its own and replaces that table only once
+     * it succeeds (#28). The name derives from nothing the caller chose, so any
+     * valid `table_name` fits. A minted canvas holds no earlier table and spills
+     * straight to the name.
      */
     const spillTable =
       input.canvas_id === undefined
         ? tableName
-        : `${tableName}_staging_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
+        : `_staging_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
 
     /**
      * The walk fetches the view's pages concurrently in CHEMBL_MAX_PAGE_SIZE pages,
@@ -1093,18 +1255,27 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
      * still in flight.
      */
     let deadlineHit = false;
-    const source = service.spillActivities(filters, ctx, {
+    const source = walkBesideCount({
+      ctx,
       deadline,
-      maxRows: config.maxSpillRows,
-      onTotal: onViewTotal,
-      onDeadline: () => {
-        deadlineHit = true;
-      },
+      filters,
+      service,
+      walkOf: (signal) =>
+        service.spillActivities(filters, ctx, {
+          deadline,
+          maxRows: config.maxSpillRows,
+          onTotal: onViewTotal,
+          onDeadline: () => {
+            deadlineHit = true;
+          },
+          ...(signal && { signal }),
+        }),
+      withCount,
     });
     /** The walk's first `limit` rows, kept as they pass to spillover — the inline preview. */
     const head: Activity[] = [];
     async function* keepHead(): AsyncGenerator<Activity> {
-      for await (const row of source) {
+      for await (const row of source.rows) {
         if (head.length < limit) head.push(row);
         yield row;
       }
@@ -1117,7 +1288,8 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
       schema: ACTIVITY_CANVAS_SCHEMA,
       caps: { maxRows: config.maxSpillRows },
       signal: ctx.signal,
-    }).finally(() => source.return(undefined));
+    }).finally(() => source.rows.return(undefined));
+    const { totalCount, typeVariant } = await settleTotal(source.total());
 
     /**
      * The bound that left rows of the view out of what the call fetched or staged
@@ -1156,7 +1328,11 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
         totalCount,
         viewTotal,
         spilled: true,
-        stagedRows: result.handle.rowCount,
+        staged: {
+          table: tableName,
+          rows: result.handle.rowCount,
+          replacesTable: input.canvas_id !== undefined,
+        },
         fetchedRows: result.handle.rowCount,
         truncatedBy,
         rowCap: config.maxSpillRows,
@@ -1202,7 +1378,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
         totalCount,
         viewTotal,
         spilled: false,
-        stagedRows: handle.rowCount,
+        staged: { table: tableName, rows: handle.rowCount },
         fetchedRows: result.previewRows.length,
         truncatedBy,
         rowCap: config.maxSpillRows,
@@ -1243,7 +1419,7 @@ export const chemblGetBioactivities = tool('chembl_get_bioactivities', {
       totalCount,
       viewTotal,
       spilled: false,
-      stagedRows: null,
+      staged: null,
       fetchedRows,
       truncatedBy: boundOf(fetchedRows),
       rowCap: config.maxSpillRows,

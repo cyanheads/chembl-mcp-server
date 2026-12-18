@@ -117,7 +117,7 @@ export const chemblSearchDrugs = tool('chembl_search_drugs', {
       .string()
       .optional()
       .describe(
-        'Case-insensitive substring of a MeSH heading or EFO term, or an exact disease identifier such as D015464 or EFO:0000339.',
+        'Case-insensitive substring of a MeSH heading or EFO term, or an exact disease identifier such as D015464, MESH:D015464, or EFO:0000339. Pasted Unicode dashes, curly quotes, and non-breaking spaces match as their ASCII forms.',
       ),
     max_phase_min: z
       .number()

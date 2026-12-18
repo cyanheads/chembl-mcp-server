@@ -10,6 +10,8 @@
  * authoritative empty one, and the notice says when the family read failed or was
  * cut short. A list the caller leaves out of `sections` is counted rather than
  * read and reports through the same three states, with the notice naming it.
+ * With `include_family_forms` the response also lists the family's member forms,
+ * read by the same request as the flags and reporting through the same states.
  * @module mcp-server/tools/definitions/chembl-get-drug-info
  */
 
@@ -178,6 +180,38 @@ const WarningSchema = z
   })
   .describe('One withdrawal or boxed-warning record ChEMBL files on a form of the drug.');
 
+const FamilyFormSchema = z
+  .object({
+    molecule_chembl_id: z.string().describe('ChEMBL molecule ID of the form.'),
+    pref_name: z
+      .string()
+      .nullable()
+      .describe('Preferred name of the form, e.g. "OSIMERTINIB MESYLATE". Null when unnamed.'),
+    max_phase: z
+      .number()
+      .nullable()
+      .describe(
+        "This form's own max clinical phase: 4 = approved, 3–1 = trial phase, 0.5 = early phase 1, −1 = clinical with the phase unknown. Null when ChEMBL records none for this form.",
+      ),
+    first_approval: z
+      .number()
+      .nullable()
+      .describe("This form's own year of first approval. Null when it records none."),
+    withdrawn: z
+      .boolean()
+      .nullable()
+      .describe(
+        'Whether ChEMBL flags this form as withdrawn from the market in at least one country. Null when unrecorded.',
+      ),
+    black_box_warning: z
+      .boolean()
+      .nullable()
+      .describe(
+        'Whether ChEMBL flags this form as carrying a boxed warning. Null when unrecorded.',
+      ),
+  })
+  .describe('One form of the drug family, at its own record.');
+
 const ListStatusSchema = z.enum(['complete', 'truncated', 'failed']);
 
 const ListFailureSchema = z.enum(['timeout', 'upstream_error']).nullable();
@@ -295,11 +329,11 @@ function buildNotice(
         ? 'the request ran out of time'
         : 'ChEMBL returned an error or could not be reached';
     clauses.push(
-      `The forms of ${id}'s family were not read (${cause}), so withdrawn and black_box_warning reflect only ${id}'s own record — a null flag is unknown, not false. Re-call chembl_get_drug_info to retry.`,
+      `The forms of ${id}'s family were not read (${cause}), so withdrawn and black_box_warning reflect only ${id}'s own record — a null flag is unknown, not false.${info.family_forms_status === undefined ? '' : ` family_forms lists only ${id}, not the whole family.`} Re-call chembl_get_drug_info to retry.`,
     );
   } else if (familyRead.status === 'truncated') {
     clauses.push(
-      `The page cap read only some of the forms of ${id}'s family, so a null withdrawn or black_box_warning is unknown, not false.`,
+      `The page cap read only some of the forms of ${id}'s family, so a null withdrawn or black_box_warning is unknown, not false.${info.family_forms_status === undefined ? '' : ` family_forms lists the forms read, not the ${info.family_forms_total_count ?? 'rest of the'} ChEMBL records for the family.`}`,
     );
   }
 
@@ -365,7 +399,7 @@ function buildNotice(
  * on `content[]`, not only in `structuredContent`.
  */
 function renderListState(
-  label: 'mechanisms' | 'indications' | 'warnings',
+  label: 'family_forms' | 'mechanisms' | 'indications' | 'warnings',
   list: {
     failure: ListFailure | null;
     /** Indication rows fetched; mechanisms and warnings carry no separate row count. */
@@ -429,7 +463,7 @@ function renderReferences(refs: z.infer<typeof ReferencesSchema>): string[] {
 export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
   title: 'chembl-get-drug-info',
   description:
-    'Drug pharmacology from ChEMBL: mechanisms of action and their targets, indications and their phases, withdrawal and boxed-warning records, and the sources ChEMBL cites for each. The molecule_chembl_id can identify the parent, a salt, or another alternate form. Both flags and every list cover the family under parent_molecule_chembl_id, including isotope-labelled forms. max_phase and first_approval describe the queried form. Withdrawn drugs retain phase 4; read withdrawn and warnings for market status. Set indication_phase_min to filter indication rows before merging by MeSH/EFO pair. Each indication keeps the contributing forms, their own phases, and distinct references. A mechanism\'s target_chembl_id chains into chembl_get_bioactivities. Set sections to return only some of the three lists; a list left out is counted, not read. Each list marks its retrieval state: "complete" covers the selected rows, "truncated" hit the page cap or was left out by sections, and "failed" leaves the list and its count unknown; see the matching *_failure.',
+    'Drug pharmacology from ChEMBL: mechanisms of action and their targets, indications and their phases, withdrawal and boxed-warning records, and the sources ChEMBL cites for each. The molecule_chembl_id can identify the parent, a salt, or another alternate form. Both flags and every list cover the family under parent_molecule_chembl_id, including isotope-labelled forms. max_phase and first_approval describe the queried form. Withdrawn drugs retain phase 4; read withdrawn and warnings for market status. Set indication_phase_min to filter indication rows before merging by MeSH/EFO pair. Each indication keeps the contributing forms, their own phases, and distinct references. A mechanism\'s target_chembl_id chains into chembl_get_bioactivities. Set sections to return only some of the three lists; a list left out is counted, not read. Set include_family_forms to also list the member forms of the family (the parent, salts, stereoisomers, and deuterated or radiolabelled analogs) with the own phase, approval year, and flags of each. Each list marks its retrieval state: "complete" covers the selected rows, "truncated" hit the page cap or was left out by sections, and "failed" leaves the list and its count unknown; see the matching *_failure.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     indication_phase_min: z
@@ -439,6 +473,12 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       .optional()
       .describe(
         'Minimum recorded phase for indication rows, from −1 to 4 (4 = approved, 0.5 = early phase 1). Applied before rows merge. Omit for all indications.',
+      ),
+    include_family_forms: z
+      .boolean()
+      .optional()
+      .describe(
+        "Set true to also list the drug's family forms (the parent, its salts, stereoisomers, and deuterated or radiolabelled analogs) in family_forms, each at its own ID, name, phase, first-approval year, and flags, with family_forms_status, family_forms_total_count, and family_forms_failure. Default false: none of those four keys appears. Costs no extra request.",
       ),
     molecule_chembl_id: moleculeRefInput.describe(
       'ChEMBL molecule ID (from chembl_search_molecules), e.g. "CHEMBL939" for gefitinib, or the molecule\'s standard InChIKey, e.g. "XGALLCVXEZPNRQ-UHFFFAOYSA-N". A salt or other alternate form answers with its parent\'s family, the same as the parent.',
@@ -516,6 +556,25 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
     warnings_total_count: z.number().nullable().describe(rowTotalDescription('warning')),
     warnings_status: ListStatusSchema.describe(statusDescription('warning')),
     warnings_failure: ListFailureSchema.describe(failureDescription('warning')),
+    family_forms: z
+      .array(FamilyFormSchema)
+      .optional()
+      .describe(
+        'Present only when include_family_forms is true. Every form of the family under parent_molecule_chembl_id, the queried form included, the parent first and then ascending ChEMBL ID. A form can have no name, phase, or approval year. Complete only when family_forms_status is "complete"; when "failed", it holds the queried form alone.',
+      ),
+    family_forms_status: ListStatusSchema.optional().describe(
+      'Present only when include_family_forms is true. Retrieval state of family_forms. "complete" = every form ChEMBL records for the family is listed. "truncated" = the single-request page cap bounded the read, so the list holds only the forms read (and the queried form). "failed" = the forms were not read (family_forms_failure says why), so family_forms is the queried form alone — NOT evidence that the family has no other forms; re-call chembl_get_drug_info to retry.',
+    ),
+    family_forms_total_count: z
+      .number()
+      .nullable()
+      .optional()
+      .describe(
+        'Present only when include_family_forms is true. The forms ChEMBL records for the family: the length of family_forms when the status is "complete"; the upstream total, which exceeds the forms read, when "truncated". Null when the read failed — unknown, never 1.',
+      ),
+    family_forms_failure: ListFailureSchema.optional().describe(
+      'Present only when include_family_forms is true. Why the forms read failed, when family_forms_status is "failed": "timeout" = the request ran out of time before ChEMBL returned the forms; "upstream_error" = ChEMBL answered with an error or could not be reached. Null when it did not fail.',
+    ),
   }),
   enrichment: {
     notice: z
@@ -552,7 +611,11 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
     const { family_read: familyRead, ...info } = await getChemblService().getDrugInfo(
       input.molecule_chembl_id,
       ctx,
-      { indicationPhaseMin: input.indication_phase_min, sections },
+      {
+        includeFamilyForms: input.include_family_forms,
+        indicationPhaseMin: input.indication_phase_min,
+        sections,
+      },
     );
     // One notice writer for every list and the family read — independent writers
     // would clobber each other on the single notice string.
@@ -643,6 +706,24 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
           `- ${mdLineStart(warning.warning_type ?? '—')} — class: ${mdInline(warning.warning_class ?? '—')} | country: ${mdInline(warning.warning_country ?? '—')} | year: ${warning.warning_year ?? '—'} | description: ${mdInline(warning.warning_description ?? '—')} | EFO: ${mdInline(warning.efo_term ?? '—')} [${mdInline(warning.efo_id ?? '—')}] | recorded on ${mdInline(warning.molecule_chembl_id ?? '—')}`,
         );
         lines.push(...renderReferences(warning.refs));
+      }
+    }
+    if (result.family_forms_status !== undefined) {
+      const forms = result.family_forms ?? [];
+      lines.push('');
+      lines.push('### Family forms');
+      lines.push(
+        renderListState('family_forms', {
+          failure: result.family_forms_failure ?? null,
+          shown: forms.length,
+          status: result.family_forms_status,
+          total: result.family_forms_total_count ?? null,
+        }),
+      );
+      for (const form of forms) {
+        lines.push(
+          `- ${mdLineStart(form.molecule_chembl_id)} — ${mdInline(form.pref_name ?? '(unnamed)')} | max phase: ${form.max_phase ?? '—'} | first approval: ${form.first_approval ?? '—'} | withdrawn: ${renderFlag(form.withdrawn)} | black box warning: ${renderFlag(form.black_box_warning)}`,
+        );
       }
     }
     return [{ type: 'text', text: lines.join('\n') }];

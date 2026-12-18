@@ -47,7 +47,7 @@ import { chemblSearchMolecules } from '@/mcp-server/tools/definitions/chembl-sea
 import { chemblSearchTargets } from '@/mcp-server/tools/definitions/chembl-search-targets.tool.js';
 import { initChemblService } from '@/services/chembl/chembl-service.js';
 import { markupNodes, parseMarkdown } from '../_commonmark.js';
-import { drugFamilyUpstream, IMATINIB } from '../_fake-drug-family-upstream.js';
+import { drugFamilyUpstream, IMATINIB, OSIMERTINIB } from '../_fake-drug-family-upstream.js';
 
 /** A `canvas_id` of the shape `CanvasIdSchema` advertises (`^[A-Za-z0-9_-]{10}$`). */
 const MINTED_CANVAS_ID = 'Ab3_xY-9Qz';
@@ -292,6 +292,15 @@ describe('success reaches both wire surfaces', () => {
       shown: 1,
       cap: 25,
     });
+    // A call without molecule_chembl_ids returns the keys it did before the input existed (#84).
+    expect(Object.keys(result.structuredContent as object).sort()).toEqual([
+      'cap',
+      'molecules',
+      'shown',
+      'totalCount',
+      'totalCountCapped',
+      'truncated',
+    ]);
     // format() renders the domain payload; the enrichment rides as its own trailing
     // block — the only place a content[]-only client sees the total and the cap.
     const [domain, trailer] = result.content as { type: string; text: string }[];
@@ -714,6 +723,19 @@ const ADVERTISED_FORMS = [
   { def: chemblSearchMolecules, field: 'query', admitted: ['chembl25', 'CHEMBL25'], refused: [] },
   {
     def: chemblSearchMolecules,
+    field: 'molecule_chembl_ids',
+    // An empty list reads as omitted, so the schema admits it.
+    admitted: [
+      [],
+      ['chembl941'],
+      ['  CHEMBL941  ', 'CHEMBL553', 'chembl553'],
+      Array(1000).fill('CHEMBL1'),
+    ],
+    // A lone string is the framework's repair to make, not a form the schema advertises.
+    refused: [['imatinib'], ['P14867'], [''], ['   '], 'CHEMBL941', Array(1001).fill('CHEMBL1')],
+  },
+  {
+    def: chemblSearchMolecules,
     field: 'limit',
     admitted: [100, 101, 10_000],
     refused: [0, 10_001],
@@ -862,6 +884,54 @@ describe('chembl_get_drug_info sections (#65)', () => {
     });
   });
 
+  it('advertises include_family_forms as an optional boolean, and nothing else new', () => {
+    const schema = advertisedInput(chemblGetDrugInfo);
+    expect(Object.keys(schema.properties).sort()).toEqual([
+      'include_family_forms',
+      'indication_phase_min',
+      'molecule_chembl_id',
+      'sections',
+    ]);
+    expect(schema.required).toEqual(['molecule_chembl_id']);
+    expect(schema.properties.include_family_forms).toMatchObject({ type: 'boolean' });
+    expect(schema.properties.include_family_forms).not.toHaveProperty('default');
+  });
+
+  it('rejects a non-boolean include_family_forms before any request', async () => {
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL3353410',
+      // @ts-expect-error Deliberately invalid wire input must fail argument validation.
+      include_family_forms: 'maybe',
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('adds no family_forms key to a default call and four to an opted-in one', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+    const plain = await runToolContract(chemblGetDrugInfo, { molecule_chembl_id: 'CHEMBL3353410' });
+    expect(
+      Object.keys(plain.structuredContent ?? {}).filter((k) => k.startsWith('family_')),
+    ).toEqual([]);
+    expect(contentText(plain)).not.toContain('family_forms');
+    const forms = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL3353410',
+      include_family_forms: true,
+    });
+    expect(
+      Object.keys(forms.structuredContent ?? {}).filter((k) => k.startsWith('family_')),
+    ).toEqual([
+      'family_forms',
+      'family_forms_status',
+      'family_forms_total_count',
+      'family_forms_failure',
+    ]);
+    expect(contentText(forms)).toContain('family_forms_status: complete');
+  });
+
   it('advertises sections as a list of the three names, empty and repeated names admitted', () => {
     const schema = advertisedInput(chemblGetDrugInfo);
     const call = (sections: ArgumentValue) => ({ molecule_chembl_id: 'CHEMBL941', sections });
@@ -947,6 +1017,17 @@ describe('chembl_get_drug_info output schema (#65)', () => {
       '$.warnings_total_count: number|null',
       '$.warnings_status: string(complete,truncated,failed)',
       '$.warnings_failure: string(timeout,upstream_error) | null',
+      '$.family_forms?: array',
+      '$.family_forms?[]: object closed',
+      '$.family_forms?[].molecule_chembl_id: string',
+      '$.family_forms?[].pref_name: string|null',
+      '$.family_forms?[].max_phase: number|null',
+      '$.family_forms?[].first_approval: number|null',
+      '$.family_forms?[].withdrawn: boolean|null',
+      '$.family_forms?[].black_box_warning: boolean|null',
+      '$.family_forms_status?: string(complete,truncated,failed)',
+      '$.family_forms_total_count?: number|null',
+      '$.family_forms_failure?: string(timeout,upstream_error) | null',
       '$.notice?: string',
     ]);
   });

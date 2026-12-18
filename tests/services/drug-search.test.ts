@@ -345,6 +345,102 @@ describe('ChemblService.searchDrugs', () => {
     },
   );
 
+  it.each(['MESH:D002289', 'mesh_d002289', 'MESH_D002289', 'Mesh:d002289', 'D002289'])(
+    'routes the MeSH ID %s to the mesh_id lookup as the bare ID',
+    async (query) => {
+      const calls = fakeUpstream([], []);
+      await new ChemblService(config).searchDrugs({ indication: query, limit: 5 }, ctx);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.searchParams.get('mesh_id__iexact')).toBe(query.slice(-7));
+      expect(calls[0]?.searchParams.has('efo_id__iexact')).toBe(false);
+    },
+  );
+
+  it.each(['MESH:xyz', 'MESH:D12', 'MESH_', 'MESH:D002289x'])(
+    'keeps %s, which holds no MeSH ID, on the title search as typed',
+    async (query) => {
+      const calls = fakeUpstream([], []);
+      await new ChemblService(config).searchDrugs({ indication: query, limit: 5 }, ctx);
+      expect(
+        calls.map(({ searchParams }) => [
+          searchParams.get('mesh_heading__icontains'),
+          searchParams.get('efo_term__icontains'),
+        ]),
+      ).toEqual([
+        [query, null],
+        [null, query],
+      ]);
+    },
+  );
+
+  it.each([
+    ['non\u2010small cell lung', 'non-small cell lung'],
+    ['non\u2011small cell lung', 'non-small cell lung'],
+    ['non\u2012small cell lung', 'non-small cell lung'],
+    ['non\u2013small cell lung', 'non-small cell lung'],
+    ['non\u2014small cell lung', 'non-small cell lung'],
+    ['non\u2015small cell lung', 'non-small cell lung'],
+    ['non\u2212small cell lung', 'non-small cell lung'],
+    ['non-small\u00A0cell lung', 'non-small cell lung'],
+    ['non-small\u2009cell\u3000lung', 'non-small cell lung'],
+    ['Crohn\u2019s disease', "Crohn's disease"],
+    ['Crohn\u2018s disease', "Crohn's disease"],
+    ['\u201Cmilk\u201D allergy', '"milk" allergy'],
+  ])('searches the title of %j as its ASCII form %j', async (query, ascii) => {
+    const calls = fakeUpstream([], []);
+    await new ChemblService(config).searchDrugs({ indication: query, limit: 5 }, ctx);
+    expect(
+      calls.map(({ searchParams }) => [
+        searchParams.get('mesh_heading__icontains'),
+        searchParams.get('efo_term__icontains'),
+      ]),
+    ).toEqual([
+      [ascii, null],
+      [null, ascii],
+    ]);
+  });
+
+  it('sends an ASCII indication unchanged and finds the rows its Unicode twin finds', async () => {
+    const rows = [indication(5, 10, 11, { efo_term: 'non-small cell lung carcinoma' })];
+    const search = async (query: string) => {
+      const calls = fakeUpstream([], rows);
+      const result = await new ChemblService(config).searchDrugs(
+        { indication: query, limit: 5 },
+        ctx,
+      );
+      return {
+        calls: calls.map((call) => call.search),
+        ids: result.items.map((i) => i.indication?.drugind_id),
+      };
+    };
+    const ascii = await search('non-small cell lung');
+    const unicode = await search('non\u2013small\u00A0cell lung');
+    expect(ascii.ids).toEqual([5]);
+    expect(unicode).toEqual(ascii);
+    expect(ascii.calls.join('\n')).toContain('mesh_heading__icontains=non-small+cell+lung&');
+    expect(ascii.calls.join('\n')).toContain('efo_term__icontains=non-small+cell+lung&');
+  });
+
+  it('redeems a cursor minted from an unnormalized indication, keyed on the text as sent', async () => {
+    const raw = 'non\u2013small cell lung';
+    const rows = [
+      indication(5, 10, 11, { efo_term: 'non-small cell lung carcinoma' }),
+      indication(8, 20, 21, { efo_term: 'non-small cell lung cancer' }),
+    ];
+    fakeUpstream([], rows);
+    const service = new ChemblService(config);
+    const first = await service.searchDrugs({ indication: raw, limit: 1 }, ctx);
+    const { query } = JSON.parse(Buffer.from(first.nextCursor ?? '', 'base64url').toString()) as {
+      query: string;
+    };
+    expect(JSON.parse(query)[2]).toBe(raw);
+    const second = await service.searchDrugs(
+      { indication: raw, limit: 1, cursor: first.nextCursor ?? undefined },
+      ctx,
+    );
+    expect(second.items.map((row) => row.indication?.drugind_id)).toEqual([8]);
+  });
+
   it('searches target and target list as one set of distinct IDs in one __in request', async () => {
     const complex = 'CHEMBL2093872';
     const calls = fakeUpstream(

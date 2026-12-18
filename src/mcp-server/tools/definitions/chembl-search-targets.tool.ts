@@ -20,6 +20,7 @@ import {
 } from '@/mcp-server/input-normalization.js';
 import { mdInline, mdNotice } from '@/mcp-server/markdown-text.js';
 import { getChemblService } from '@/services/chembl/chembl-service.js';
+import { normalizeSearchText } from '@/services/chembl/search-text.js';
 
 /** The most targets one call returns; a larger `limit` is served at this cap. */
 const MAX_LIMIT = 100;
@@ -148,7 +149,7 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
       .string()
       .optional()
       .describe(
-        'Case-insensitive substring of the preferred name or a component synonym, e.g. "COX-2". With gene_symbol, query matches preferred names only. A ChEMBL target ID in any case, e.g. "CHEMBL203", instead matches that one target.',
+        'Case-insensitive substring of the preferred name or a component synonym, e.g. "COX-2"; pasted Unicode dashes, curly quotes, and non-breaking spaces match as their ASCII forms. With gene_symbol, query matches preferred names only. A ChEMBL target ID in any case, e.g. "CHEMBL203", instead matches that one target.',
       ),
     accession: optionalCodeInput.describe(
       'UniProt accession of a target component, e.g. "P00533". The most precise resolver — from the uniprot/protein server.',
@@ -245,7 +246,8 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
      */
     const targetChemblId =
       query && isChemblId(query.toUpperCase()) ? query.toUpperCase() : undefined;
-    const nameQuery = targetChemblId ? undefined : query;
+    // The cursor carries no query text, so folding Unicode punctuation here leaves every minted cursor valid.
+    const nameQuery = targetChemblId || !query ? undefined : normalizeSearchText(query);
     // Every accession and target type ChEMBL records is uppercase; the schema has trimmed and uppercased both.
     const accession = input.accession;
     const geneSymbol = input.gene_symbol?.trim() || undefined;
@@ -317,16 +319,14 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
       ctx.enrich.truncated({
         shown: page.items.length,
         cap: limit,
-        // A clamped limit is already the maximum, so the default "raise the cap" advice would not hold.
-        ...((limitNotice || nameNotice) && {
-          guidance: [
-            nameNotice,
-            limitNotice,
-            `Showing ${page.items.length} of ${page.totalCount}; pass nextCursor back as cursor for the next page.`,
-          ]
-            .filter(Boolean)
-            .join(' '),
-        }),
+        // The framework default ("raise the cap") never names nextCursor and dead-ends at the maximum limit.
+        guidance: [
+          nameNotice,
+          limitNotice,
+          `Showing ${page.items.length} of ${page.totalCount}; pass nextCursor back as cursor for the next page.`,
+        ]
+          .filter(Boolean)
+          .join(' '),
       });
     } else {
       ctx.enrich({ truncated: false, shown: page.items.length, cap: limit });

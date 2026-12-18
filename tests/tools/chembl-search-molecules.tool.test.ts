@@ -48,6 +48,25 @@ afterEach(() => {
 
 const ctx = () => createMockContext({ tenantId: 'default', errors: chemblSearchMolecules.errors });
 
+/** Answer every call with one body; a fresh Response per call. */
+function stub(body: unknown, status = 200): void {
+  fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(body, status)));
+}
+const firstUrl = () => String(fetchMock.mock.calls[0]?.[0]);
+
+/** Run through the full contract; hand back structuredContent and the content[] lines. */
+async function call(input: Record<string, unknown>) {
+  const result = await runToolContract(chemblSearchMolecules, input, {
+    context: { tenantId: 'default' },
+  });
+  expect(result.isError).toBeFalsy();
+  const lines = result.content
+    .map((b) => (b.type === 'text' ? b.text : ''))
+    .join('\n')
+    .split('\n');
+  return { structured: result.structuredContent as Record<string, unknown>, lines };
+}
+
 const aspirinRaw = {
   molecule_chembl_id: 'CHEMBL25',
   pref_name: 'ASPIRIN',
@@ -379,19 +398,6 @@ describe('chembl_search_molecules — ChEMBL search ceilings (#42)', () => {
     ...extra,
   });
 
-  /** Run through the full contract; hand back structuredContent and the content[] lines. */
-  async function call(input: Record<string, unknown>) {
-    const result = await runToolContract(chemblSearchMolecules, input, {
-      context: { tenantId: 'default' },
-    });
-    expect(result.isError).toBeFalsy();
-    const lines = result.content
-      .map((b) => (b.type === 'text' ? b.text : ''))
-      .join('\n')
-      .split('\n');
-    return { structured: result.structuredContent as Record<string, unknown>, lines };
-  }
-
   it('flags a substructure search at its ceiling as a lower bound on both surfaces', async () => {
     stubMoleculeCorpus(30_000);
     const { structured, lines } = await call(pyridine());
@@ -434,9 +440,12 @@ describe('chembl_search_molecules — ChEMBL search ceilings (#42)', () => {
       totalCount: 2539,
       totalCountCapped: false,
       truncated: true,
-      notice: 'Results capped at 2; showing 2. Raise the cap or narrow with filters.',
+      notice: 'Showing 2 of 2539; pass nextCursor back as cursor for the next page.',
     });
     expect(lines).toContain('**totalCountCapped:** false');
+    expect(lines).toContain(
+      '> Showing 2 of 2539; pass nextCursor back as cursor for the next page.',
+    );
   });
 
   it.each([
@@ -449,9 +458,57 @@ describe('chembl_search_molecules — ChEMBL search ceilings (#42)', () => {
       totalCount: total,
       totalCountCapped: false,
       truncated: true,
-      notice: 'Results capped at 2; showing 2. Raise the cap or narrow with filters.',
+      notice: `Showing 2 of ${total}; pass nextCursor back as cursor for the next page.`,
     });
     expect(lines).toContain('**totalCountCapped:** false');
+  });
+
+  it('names nextCursor on a max-limit page, never advising a raise of the cap (#79)', async () => {
+    stubMoleculeCorpus(618);
+    const { structured, lines } = await call({ query: 'kinase', limit: 100 });
+    const notice = 'Showing 100 of 618; pass nextCursor back as cursor for the next page.';
+    expect(structured).toMatchObject({ truncated: true, shown: 100, cap: 100, notice });
+    expect(structured.nextCursor).toEqual(expect.any(String));
+    expect(lines).toContain(`> ${notice}`);
+    expect(JSON.stringify(structured)).not.toContain('Raise the cap');
+  });
+
+  it('names nextCursor on a capped similarity page (#79)', async () => {
+    stubMoleculeCorpus(595);
+    const { structured } = await call({
+      structure: 'CC(=O)Oc1ccccc1C(=O)O',
+      search_type: 'similarity',
+      similarity_threshold: 40,
+      limit: 100,
+    });
+    expect(structured.notice).toBe(
+      'Showing 100 of 595; pass nextCursor back as cursor for the next page.',
+    );
+  });
+
+  it('names nextCursor on a later capped page of a cursor walk (#79)', async () => {
+    stubMoleculeCorpus(618);
+    const { structured } = await call({
+      query: 'kinase',
+      limit: 100,
+      cursor: encodeCursor({ offset: 100, limit: 100 }),
+    });
+    expect(structured.notice).toBe(
+      'Showing 100 of 618; pass nextCursor back as cursor for the next page.',
+    );
+  });
+
+  it('keeps an ignored-input clause ahead of the continuation clause (#79)', async () => {
+    stubMoleculeCorpus(618);
+    const { structured } = await call({
+      query: 'kinase',
+      structure: 'c1ccccc1',
+      search_type: 'name',
+      limit: 100,
+    });
+    expect(structured.notice).toBe(
+      'structure was ignored: search_type=name searches by query only; set search_type to exact, similarity, or substructure to search by structure. Showing 100 of 618; pass nextCursor back as cursor for the next page.',
+    );
   });
 
   it.each([
@@ -528,18 +585,140 @@ describe('chembl_search_molecules — ChEMBL search ceilings (#42)', () => {
 });
 
 /**
+ * ChEMBL's `/substructure` answers 0 matches for a SMILES that carries `/` or `\`
+ * bond-direction markers, where the same SMILES without them matches (#77).
+ * The fake mirrors that: its hit count depends only on whether the decoded query
+ * carries a marker, and every request URL lands in the returned list.
+ */
+describe('chembl_search_molecules — substructure SMILES with E/Z markers (#77)', () => {
+  const RESVERATROL = 'Oc1ccc(/C=C/c2cc(O)cc(O)c2)cc1';
+  const RESVERATROL_PLAIN = 'Oc1ccc(C=Cc2cc(O)cc(O)c2)cc1';
+  const TAMOXIFEN = 'CC/C(=C(\\c1ccccc1)c1ccc(OCCN(C)C)cc1)c1ccccc1';
+  const TAMOXIFEN_PLAIN = 'CCC(=C(c1ccccc1)c1ccc(OCCN(C)C)cc1)c1ccccc1';
+
+  /** The SMILES path segment of a `/substructure/{smiles}.json` request, decoded. */
+  const smilesOf = (url: URL) =>
+    decodeURIComponent(url.pathname.replace(/^.*\/substructure\//, '').replace(/\.json$/, ''));
+
+  function stubMarkerUpstream(hits = 3): URL[] {
+    const requests: URL[] = [];
+    fetchMock.mockImplementation((input: string | URL) => {
+      const url = new URL(String(input));
+      requests.push(url);
+      const smiles = smilesOf(url);
+      const matched = /[/\\]/.test(smiles) ? [] : corpusIds(hits);
+      return Promise.resolve(
+        jsonResponse({
+          molecules: matched.map((molecule_chembl_id) => ({ ...aspirinRaw, molecule_chembl_id })),
+          page_meta: { total_count: matched.length },
+        }),
+      );
+    });
+    return requests;
+  }
+
+  const markerNotice = (what: string, plain: string) =>
+    `No compound matched ${what}. ChEMBL's substructure search returns no matches for a SMILES with E/Z bond-direction markers (/ or \\), even for a compound's own canonical SMILES: search "${plain}", the same SMILES without them, which matches both isomers.`;
+
+  it.each([
+    ['a / marker', RESVERATROL, RESVERATROL_PLAIN],
+    ['a \\ marker', TAMOXIFEN, TAMOXIFEN_PLAIN],
+  ])(
+    'names the marker-free SMILES on a zero-hit page with %s, on both surfaces',
+    async (_label, structure, plain) => {
+      const requests = stubMarkerUpstream();
+      const { structured, lines } = await call({
+        structure,
+        search_type: 'substructure',
+        limit: 5,
+      });
+      const notice = markerNotice(`substructure structure "${structure}"`, plain);
+      expect(structured).toMatchObject({ molecules: [], totalCount: 0, notice });
+      // A CommonMark read of content[] gives back the notice as written, backslash included.
+      expect(parseMarkdown(lines.join('\n')).text).toContain(notice);
+      expect(notice).not.toContain('try a smaller substructure');
+      // The query is sent as written: the marker survives in the request path.
+      expect(requests).toHaveLength(1);
+      expect(smilesOf(requests[0] as URL)).toBe(structure);
+    },
+  );
+
+  it('leaves the marker-free SMILES of the same compound matching, with no notice', async () => {
+    stubMarkerUpstream();
+    const { structured } = await call({
+      structure: RESVERATROL_PLAIN,
+      search_type: 'substructure',
+      limit: 5,
+    });
+    expect(structured).toMatchObject({ totalCount: 3 });
+    expect(structured).not.toHaveProperty('notice');
+  });
+
+  it('keeps the max_phase_min retry sentence beside the marker notice', async () => {
+    stubMarkerUpstream();
+    const { structured } = await call({
+      structure: RESVERATROL,
+      search_type: 'substructure',
+      max_phase_min: 3,
+      limit: 5,
+    });
+    expect(structured.notice).toBe(
+      `${markerNotice(`substructure structure "${RESVERATROL}" with max_phase_min=3`, RESVERATROL_PLAIN)} If that still finds nothing, retry without max_phase_min: it keeps only compounds whose recorded max clinical phase is at least 3, and one with no recorded phase never passes.`,
+    );
+  });
+
+  it('gives no marker notice on a substructure page that has hits', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(jsonResponse({ molecules: [aspirinRaw], page_meta: { total_count: 1 } })),
+    );
+    const { structured } = await call({
+      structure: RESVERATROL,
+      search_type: 'substructure',
+      limit: 5,
+    });
+    expect(structured).toMatchObject({ totalCount: 1 });
+    expect(structured).not.toHaveProperty('notice');
+  });
+
+  it.each(['exact', 'similarity'])(
+    'gives no marker notice on a zero-hit %s search with markers',
+    async (searchType) => {
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(jsonResponse({ molecules: [], page_meta: { total_count: 0 } })),
+      );
+      const { structured } = await call({ structure: RESVERATROL, search_type: searchType });
+      expect(String(structured.notice)).not.toContain('bond-direction');
+    },
+  );
+
+  it('keeps the smaller-substructure hint for a zero-hit search without markers', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(jsonResponse({ molecules: [], page_meta: { total_count: 0 } })),
+    );
+    const { structured } = await call({ structure: 'c1ccncc1', search_type: 'substructure' });
+    expect(structured.notice).toBe(
+      'No compound matched substructure structure "c1ccncc1": check the SMILES or try a smaller substructure.',
+    );
+  });
+
+  it('gives no marker notice on a cursor page past the end', async () => {
+    stubMarkerUpstream();
+    const { structured } = await call({
+      structure: RESVERATROL,
+      search_type: 'substructure',
+      cursor: encodeCursor({ offset: 5, limit: 5 }),
+    });
+    expect(String(structured.notice ?? '')).not.toContain('bond-direction');
+  });
+});
+
+/**
  * A `query` that is itself a unique identifier resolves through the by-resource
  * lookup (#7), so the count the agent reasons over is 1 rather than the fuzzy
  * endpoint's 10000 result window — and the page it gets back is complete, so it
  * carries no continuation.
  */
 describe('chembl_search_molecules — exact-identifier queries', () => {
-  /** Answer every call with one body; a fresh Response per call. */
-  function stub(body: unknown, status = 200): void {
-    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(body, status)));
-  }
-  const firstUrl = () => String(fetchMock.mock.calls[0]?.[0]);
-
   it.each([
     'BSYNRYMUTXBXSQ-UHFFFAOYSA-N',
     'bsynrymutxbxsq-uhfffaoysa-n',
@@ -588,20 +767,111 @@ describe('chembl_search_molecules — exact-identifier queries', () => {
     expect(getEnrichment(c)).toMatchObject({ truncated: false, shown: 1, cap: 1 });
   });
 
-  it('keeps a filtered identifier query on the fuzzy path, never dropping the filter', async () => {
-    stub({
-      molecules: [aspirinRaw, { ...aspirinRaw, molecule_chembl_id: 'CHEMBL1697753' }],
-      page_meta: { total_count: 2 },
+  /**
+   * With max_phase_min set, an identifier query still resolves to its one record
+   * (#76) and the filter is checked on it, never sent: the fuzzy search it used to
+   * fall to returned a ChEMBL ID's salts and padded an InChIKey with unrelated drugs.
+   */
+  describe('with max_phase_min (#76)', () => {
+    /** Answer a by-resource lookup with `body`, one fresh Response per call. */
+    const stubRecord = (phase: string | null) => stub({ ...aspirinRaw, max_phase: phase });
+
+    it('keeps a record at or above the minimum: only that record, a total of 1, no cursor, no fuzzy search', async () => {
+      stubRecord('4.0');
+      const c = ctx();
+      const result = await chemblSearchMolecules.handler(
+        chemblSearchMolecules.input.parse({ query: 'CHEMBL25', max_phase_min: 4, limit: 5 }),
+        c,
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const url = new URL(firstUrl());
+      expect(url.pathname).toBe('/chembl/api/data/molecule/CHEMBL25.json');
+      expect(url.searchParams.has('max_phase__gte')).toBe(false);
+      expect(idsOf(result.molecules)).toEqual(['CHEMBL25']);
+      expect(result).not.toHaveProperty('nextCursor');
+      expect(getEnrichment(c)).toMatchObject({ totalCount: 1, truncated: false, shown: 1 });
     });
-    const c = ctx();
-    const result = await chemblSearchMolecules.handler(
-      chemblSearchMolecules.input.parse({ query: 'CHEMBL25', max_phase_min: 4 }),
-      c,
+
+    it.each(['BSYNRYMUTXBXSQ-UHFFFAOYSA-N', 'bsynrymutxbxsq-uhfffaoysa-n'])(
+      'answers InChIKey %j with only aspirin, a total of 1, where the fuzzy search found 59',
+      async (query) => {
+        stubRecord('4.0');
+        const c = ctx();
+        const result = await chemblSearchMolecules.handler(
+          chemblSearchMolecules.input.parse({ query, max_phase_min: 4, limit: 5 }),
+          c,
+        );
+        expect(new URL(firstUrl()).pathname).toBe(
+          '/chembl/api/data/molecule/BSYNRYMUTXBXSQ-UHFFFAOYSA-N.json',
+        );
+        expect(idsOf(result.molecules)).toEqual(['CHEMBL25']);
+        expect(result).not.toHaveProperty('nextCursor');
+        expect(getEnrichment(c)).toMatchObject({ totalCount: 1 });
+      },
     );
-    expect(firstUrl()).toContain('/molecule/search.json');
-    expect(firstUrl()).toContain('max_phase__gte=4');
-    expect(idsOf(result.molecules)).toEqual(['CHEMBL25', 'CHEMBL1697753']);
-    expect(getEnrichment(c)).toMatchObject({ totalCount: 2 });
+
+    it.each([
+      ['a phase below the minimum', '3.0', 4],
+      ['no recorded phase', null, 4],
+      ['no recorded phase, at minimum 0', null, 0],
+    ])(
+      'answers a record with %s as an empty page over a total of 0, naming max_phase_min on both surfaces',
+      async (_label, phase, min) => {
+        stubRecord(phase);
+        const result = await runToolContract(
+          chemblSearchMolecules,
+          { query: 'CHEMBL25', max_phase_min: min },
+          { context: { tenantId: 'default' } },
+        );
+        const notice = `No compound matched query "CHEMBL25" with max_phase_min=${min}. Retry without max_phase_min first: it keeps only compounds whose recorded max clinical phase is at least ${min}, and one with no recorded phase never passes. Otherwise check the spelling or try a broader name.`;
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ molecules: [], totalCount: 0, notice });
+        const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+        expect(text.split('\n')).toContain(`> ${notice}`);
+      },
+    );
+
+    it('answers a well-formed ID ChEMBL does not hold as an empty page, not an error', async () => {
+      stub({ error_message: 'not found' }, 404);
+      const c = ctx();
+      const result = await chemblSearchMolecules.handler(
+        chemblSearchMolecules.input.parse({ query: 'CHEMBL999999999', max_phase_min: 4 }),
+        c,
+      );
+      expect(result.molecules).toEqual([]);
+      expect(getEnrichment(c)).toMatchObject({ totalCount: 0 });
+    });
+
+    it('reports a cursor redeemed past a passing record as an exhausted walk', async () => {
+      stubRecord('4.0');
+      const c = ctx();
+      const result = await chemblSearchMolecules.handler(
+        chemblSearchMolecules.input.parse({
+          query: 'CHEMBL25',
+          max_phase_min: 4,
+          limit: 3,
+          cursor: encodeCursor({ offset: 1, limit: 3 }),
+        }),
+        c,
+      );
+      expect(result.molecules).toEqual([]);
+      expect(result).not.toHaveProperty('nextCursor');
+      const enrichment = getEnrichment(c) as { notice?: string; totalCount?: number };
+      expect(enrichment.totalCount).toBe(1);
+      expect(enrichment.notice).toContain('walk is complete');
+    });
+
+    it('sends a lowercase ChEMBL ID with the filter to the name search, as before', async () => {
+      stub({ molecules: [aspirinRaw], page_meta: { total_count: 1 } });
+      await chemblSearchMolecules.handler(
+        chemblSearchMolecules.input.parse({ query: 'chembl25', max_phase_min: 4 }),
+        ctx(),
+      );
+      const url = new URL(firstUrl());
+      expect(url.pathname).toBe('/chembl/api/data/molecule/search.json');
+      expect(url.searchParams.get('q')).toBe('chembl25');
+      expect(url.searchParams.get('max_phase__gte')).toBe('4');
+    });
   });
 
   it('returns the empty-result notice for a well-formed identifier ChEMBL does not hold', async () => {
@@ -637,6 +907,299 @@ describe('chembl_search_molecules — exact-identifier queries', () => {
     // Not a spelling problem — the identifier resolved, the window ran past it.
     expect(enrichment.notice).toContain('walk is complete');
     expect(enrichment.notice).not.toContain('spelling');
+  });
+});
+
+/** A raw list record of a molecule `id` at max phase `phase`, every other field as aspirin's. */
+const listRow = (id: string, phase: string | null = '4.0') => ({
+  ...aspirinRaw,
+  molecule_chembl_id: id,
+  pref_name: `NAME OF ${id}`,
+  max_phase: phase,
+});
+
+/**
+ * A fake `/molecule.json` `__in` list that answers the way ChEMBL does: an exact-case
+ * match (so a lowercase ID finds nothing), the rows in ascending ID order whatever
+ * order they were asked in, IDs it holds no molecule for dropped with HTTP 200, and a
+ * 20-row page unless `limit` says otherwise. Every request URL lands in the returned list.
+ */
+function stubMoleculeLookup(records: Record<string, unknown>[]): URL[] {
+  const requests: URL[] = [];
+  const digits = (row: Record<string, unknown>) => Number(String(row.molecule_chembl_id).slice(6));
+  fetchMock.mockImplementation((input: string | URL) => {
+    const url = new URL(String(input));
+    requests.push(url);
+    const asked = new Set((url.searchParams.get('molecule_chembl_id__in') ?? '').split(','));
+    const limit = Number(url.searchParams.get('limit') ?? 20);
+    const molecules = records
+      .filter((row) => asked.has(String(row.molecule_chembl_id)))
+      .sort((a, b) => digits(a) - digits(b))
+      .slice(0, limit);
+    return Promise.resolve(
+      jsonResponse({ molecules, page_meta: { total_count: molecules.length } }),
+    );
+  });
+  return requests;
+}
+
+/**
+ * `molecule_chembl_ids` (#84): a shortlist of molecule IDs read in one `__in` request,
+ * rows in the order given, the IDs ChEMBL holds no molecule for in `not_found_ids` and
+ * the IDs past the per-call cap in `deferred_ids`, both present only in this mode.
+ */
+describe('chembl_search_molecules — molecule_chembl_ids (#84)', () => {
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `CHEMBL${1000 + i}`);
+
+  /** Run through the full contract; hand back structuredContent and the content[] lines. */
+  async function call(input: Record<string, unknown>) {
+    const result = await runToolContract(chemblSearchMolecules, input, {
+      context: { tenantId: 'default' },
+    });
+    const lines = result.content
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('\n')
+      .split('\n');
+    return { result, lines, structured: result.structuredContent as Record<string, any> };
+  }
+
+  it('returns three valid IDs as three rows in the order given, with both lists empty and no notice', async () => {
+    const requests = stubMoleculeLookup([
+      listRow('CHEMBL941'),
+      listRow('CHEMBL553'),
+      listRow('CHEMBL3353410'),
+    ]);
+    const { result, structured } = await call({
+      molecule_chembl_ids: ['CHEMBL941', 'CHEMBL553', 'CHEMBL3353410'],
+    });
+    expect(result.isError).toBeFalsy();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.pathname).toBe('/chembl/api/data/molecule.json');
+    expect(idsOf(structured.molecules)).toEqual(['CHEMBL941', 'CHEMBL553', 'CHEMBL3353410']);
+    expect(structured).toEqual({
+      molecules: structured.molecules,
+      not_found_ids: [],
+      deferred_ids: [],
+      totalCount: 3,
+      totalCountCapped: false,
+      truncated: false,
+      shown: 3,
+      cap: 100,
+    });
+    expect(structured).not.toHaveProperty('nextCursor');
+  });
+
+  it('reads chembl941 as CHEMBL941 and looks a repeated ID up once', async () => {
+    const requests = stubMoleculeLookup([listRow('CHEMBL941'), listRow('CHEMBL553')]);
+    const { structured } = await call({
+      molecule_chembl_ids: ['chembl941', ' CHEMBL553 ', 'CHEMBL941', 'chembl553'],
+    });
+    expect(requests[0]?.searchParams.get('molecule_chembl_id__in')).toBe('CHEMBL941,CHEMBL553');
+    expect(requests[0]?.searchParams.get('limit')).toBe('2');
+    expect(idsOf(structured.molecules)).toEqual(['CHEMBL941', 'CHEMBL553']);
+  });
+
+  it('selects only the fields the normalizer reads', async () => {
+    const requests = stubMoleculeLookup([listRow('CHEMBL941')]);
+    await call({ molecule_chembl_ids: ['CHEMBL941'] });
+    expect(requests[0]?.searchParams.get('only')?.split(',').sort()).toEqual([
+      'max_phase',
+      'molecule_chembl_id',
+      'molecule_hierarchy',
+      'molecule_properties',
+      'molecule_structures',
+      'molecule_type',
+      'pref_name',
+    ]);
+  });
+
+  it('looks up the first 100 of 120 distinct IDs in one request and defers the other 20 with a notice', async () => {
+    const requests = stubMoleculeLookup(ids(120).map((id) => listRow(id)));
+    const { structured, lines } = await call({ molecule_chembl_ids: ids(120) });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.searchParams.get('molecule_chembl_id__in')?.split(',')).toEqual(ids(100));
+    expect(requests[0]?.searchParams.get('limit')).toBe('100');
+    expect(idsOf(structured.molecules)).toEqual(ids(100));
+    expect(structured.deferred_ids).toEqual(ids(120).slice(100));
+    expect(structured.not_found_ids).toEqual([]);
+    expect(structured).toMatchObject({ totalCount: 100, truncated: true, shown: 100, cap: 100 });
+    const notice =
+      'Not looked up: 20 IDs past the first 100 distinct (deferred_ids) — call again with deferred_ids as molecule_chembl_ids.';
+    expect(structured.notice).toBe(notice);
+    expect(lines).toContain(`> ${notice}`);
+    expect(lines).toContain(`Deferred: ${ids(120).slice(100).join(', ')}`);
+  });
+
+  it('lists an unknown ID in not_found_ids, the call succeeding with the rest', async () => {
+    stubMoleculeLookup([listRow('CHEMBL941'), listRow('CHEMBL553')]);
+    const { result, structured, lines } = await call({
+      molecule_chembl_ids: ['CHEMBL941', 'CHEMBL99999999901', 'CHEMBL553'],
+    });
+    expect(result.isError).toBeFalsy();
+    expect(idsOf(structured.molecules)).toEqual(['CHEMBL941', 'CHEMBL553']);
+    expect(structured.not_found_ids).toEqual(['CHEMBL99999999901']);
+    expect(structured).toMatchObject({ totalCount: 2, shown: 2 });
+    const notice =
+      'No molecule record in ChEMBL for 1 of 3 IDs looked up (not_found_ids) — molecule IDs come from the molecule_chembl_id or parent_molecule_chembl_id of chembl_search_molecules and chembl_get_bioactivities rows; a target, assay, or document ID matches none.';
+    expect(structured.notice).toBe(notice);
+    expect(lines).toContain(`> ${notice}`);
+    expect(lines).toContain('Not found: CHEMBL99999999901');
+  });
+
+  it('applies max_phase_min locally: a phase-3 and a null-phase row are omitted, counted in the notice only', async () => {
+    const requests = stubMoleculeLookup([
+      listRow('CHEMBL941', '4.0'),
+      listRow('CHEMBL165', '3.0'),
+      listRow('CHEMBL3353410', null),
+    ]);
+    const { structured, lines } = await call({
+      molecule_chembl_ids: ['CHEMBL941', 'CHEMBL165', 'CHEMBL3353410', 'CHEMBL99999999901'],
+      max_phase_min: 4,
+    });
+    expect(requests[0]?.searchParams.has('max_phase__gte')).toBe(false);
+    expect(idsOf(structured.molecules)).toEqual(['CHEMBL941']);
+    // Dropped by the filter is not a miss: only the unknown ID is not found.
+    expect(structured.not_found_ids).toEqual(['CHEMBL99999999901']);
+    expect(structured).toMatchObject({ totalCount: 1, shown: 1 });
+    const notice =
+      'No molecule record in ChEMBL for 1 of 4 IDs looked up (not_found_ids) — molecule IDs come from the molecule_chembl_id or parent_molecule_chembl_id of chembl_search_molecules and chembl_get_bioactivities rows; a target, assay, or document ID matches none. max_phase_min=4 left out 2 of the 3 molecules found, each with a lower recorded max clinical phase or none, which never passes; they are not in not_found_ids.';
+    expect(structured.notice).toBe(notice);
+    expect(lines).toContain(`> ${notice}`);
+    expect(lines.join('\n')).not.toContain('CHEMBL165');
+  });
+
+  it('answers a filter that drops every row as no molecules with both lists on both surfaces', async () => {
+    stubMoleculeLookup([listRow('CHEMBL165', '3.0')]);
+    const { result, structured, lines } = await call({
+      molecule_chembl_ids: ['CHEMBL165'],
+      max_phase_min: 4,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(structured).toMatchObject({
+      molecules: [],
+      not_found_ids: [],
+      deferred_ids: [],
+      totalCount: 0,
+    });
+    expect(lines.slice(0, 4)).toEqual([
+      'No matching compounds.',
+      '',
+      'Not found: none',
+      'Deferred: none',
+    ]);
+    expect(structured.notice).toContain('max_phase_min=4 left out 1 of the 1 molecule found');
+  });
+
+  it('keeps a phase-0 row at max_phase_min 0, and drops a null-phase one', async () => {
+    stubMoleculeLookup([listRow('CHEMBL1', '0.0'), listRow('CHEMBL2', null)]);
+    const { structured } = await call({
+      molecule_chembl_ids: ['CHEMBL1', 'CHEMBL2'],
+      max_phase_min: 0,
+    });
+    expect(idsOf(structured.molecules)).toEqual(['CHEMBL1']);
+  });
+
+  it('renders each row on content[] as the single-ID search does, then the two lists', async () => {
+    stubMoleculeLookup([listRow('CHEMBL941'), listRow('CHEMBL553')]);
+    const { lines } = await call({ molecule_chembl_ids: ['CHEMBL553', 'CHEMBL941'] });
+    const text = lines.join('\n');
+    expect(text.indexOf('**CHEMBL553**')).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf('**CHEMBL553**')).toBeLessThan(text.indexOf('**CHEMBL941**'));
+    const at = lines.indexOf('Not found: none');
+    expect(at).toBeGreaterThan(0);
+    expect(lines[at + 1]).toBe('Deferred: none');
+  });
+
+  it.each([
+    ['query', { query: 'imatinib' }],
+    ['structure', { structure: 'CCO', search_type: 'exact' }],
+    ['query and structure', { query: 'imatinib', structure: 'CCO' }],
+  ])(
+    'fails %s with the list as conflicting_inputs (-32602) before any request',
+    async (_label, extra) => {
+      const { result, lines } = await call({ molecule_chembl_ids: ['CHEMBL941'], ...extra });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'conflicting_inputs' } },
+      });
+      expect(lines.join('\n')).toContain('molecule_chembl_ids cannot be combined with');
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('declares conflicting_inputs as -32602', () => {
+    expect(chemblSearchMolecules.errors).toContainEqual(
+      expect.objectContaining({
+        reason: 'conflicting_inputs',
+        code: JsonRpcErrorCode.InvalidParams,
+      }),
+    );
+  });
+
+  it('names each input the list mode does not read, redeeming no cursor', async () => {
+    stubMoleculeLookup([listRow('CHEMBL941')]);
+    const { structured } = await call({
+      molecule_chembl_ids: ['CHEMBL941'],
+      search_type: 'similarity',
+      similarity_threshold: 90,
+      limit: 5,
+      // Not decoded here: a cursor this mode does not read cannot fail it.
+      cursor: 'not-a-cursor',
+    });
+    expect(idsOf(structured.molecules)).toEqual(['CHEMBL941']);
+    expect(structured.notice).toBe(
+      'search_type, similarity_threshold, limit, cursor were ignored: molecule_chembl_ids returns one row per ID found, in the order given, with no search mode or paging.',
+    );
+  });
+
+  it('names a lone ignored limit in the singular', async () => {
+    stubMoleculeLookup([listRow('CHEMBL941')]);
+    const { structured } = await call({ molecule_chembl_ids: ['CHEMBL941'], limit: 1 });
+    expect(structured.notice).toBe(
+      'limit was ignored: molecule_chembl_ids returns one row per ID found, in the order given, with no search mode or paging.',
+    );
+    expect(idsOf(structured.molecules)).toEqual(['CHEMBL941']);
+  });
+
+  it('reads an empty list as omitted: the query searches, and neither list appears', async () => {
+    stub({ molecules: [aspirinRaw], page_meta: { total_count: 1 } });
+    const { structured } = await call({ query: 'aspirin', molecule_chembl_ids: [] });
+    expect(new URL(firstUrl()).pathname).toBe('/chembl/api/data/molecule/search.json');
+    expect(structured).not.toHaveProperty('not_found_ids');
+    expect(structured).not.toHaveProperty('deferred_ids');
+  });
+
+  it('fails an empty list with no query as missing_input, as an omitted one does', async () => {
+    const { result } = await call({ molecule_chembl_ids: [] });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'missing_input' } },
+    });
+  });
+
+  it('rejects a value that is no ChEMBL ID at the schema, before any request', async () => {
+    const { result } = await call({ molecule_chembl_ids: ['imatinib'] });
+    expect(result.isError).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('carries neither list on a name search, an identifier lookup, or a structure search', async () => {
+    const keys = ['cap', 'molecules', 'shown', 'totalCount', 'totalCountCapped', 'truncated'];
+    stub({ molecules: [aspirinRaw], page_meta: { total_count: 1 } });
+    const byName = await call({ query: 'aspirin' });
+    expect(Object.keys(byName.structured).sort()).toEqual(keys);
+    stub(aspirinRaw);
+    const byId = await call({ query: 'CHEMBL25', max_phase_min: 4 });
+    expect(Object.keys(byId.structured).sort()).toEqual(keys);
+    stub({ molecule_chembl_id: 'CHEMBL25', max_phase: '4' });
+    const byStructure = await call({ search_type: 'exact', structure: 'CCO' });
+    expect(Object.keys(byStructure.structured).sort()).toEqual(keys);
+  });
+
+  it('declares both lists optional on the output, described as present only for an ID-list call', () => {
+    const shape = chemblSearchMolecules.output.shape;
+    expect(shape.not_found_ids.isOptional()).toBe(true);
+    expect(shape.deferred_ids.isOptional()).toBe(true);
+    expect(shape.not_found_ids.description).toContain('molecule_chembl_ids was supplied');
   });
 });
 

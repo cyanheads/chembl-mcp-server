@@ -15,6 +15,7 @@
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { type MeterProvider, metrics } from '@opentelemetry/api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ACTIVITY_FIELDS,
@@ -416,23 +417,65 @@ describe('ChemblService.searchMolecules — exact-shape routing', () => {
   });
 
   /**
-   * The by-resource lookup is a single record, so a filtered query stays on the
-   * fuzzy endpoint — dropping the filter silently is the failure this guards.
+   * With max_phase_min set (#76), an identifier query still resolves through the
+   * by-resource lookup: the filter has no counterpart on that route, so it is checked
+   * on the one record and never sent. The fuzzy search it used to fall to returned a
+   * ChEMBL ID's salts and padded an InChIKey with unrelated drugs.
    */
-  it('falls back to the fuzzy endpoint when max_phase_min filters an exact-shaped query', async () => {
-    stub({ molecules: [{ molecule_chembl_id: 'CHEMBL25' }], page_meta: { total_count: 3 } });
-    const page = await search('CHEMBL25', { maxPhaseMin: 4 });
-    expect(firstUrl()).toContain('/molecule/search.json');
-    expect(firstUrl()).toContain('q=CHEMBL25');
-    expect(firstUrl()).toContain('max_phase__gte=4');
-    expect(page.totalCount).toBe(3);
-  });
+  describe('a ChEMBL ID or InChIKey with max_phase_min (#76)', () => {
+    it.each([
+      ['CHEMBL25', 'CHEMBL25'],
+      ['BSYNRYMUTXBXSQ-UHFFFAOYSA-N', 'BSYNRYMUTXBXSQ-UHFFFAOYSA-N'],
+      ['bsynrymutxbxsq-uhfffaoysa-n', 'BSYNRYMUTXBXSQ-UHFFFAOYSA-N'],
+    ])('resolves %s through /molecule/{id}.json with no max_phase__gte', async (query, id) => {
+      stub(aspirinRecord);
+      const page = await search(query, { maxPhaseMin: 4 });
+      const url = new URL(firstUrl());
+      expect(url.pathname).toBe(`/chembl/api/data/molecule/${id}.json`);
+      expect(url.searchParams.has('max_phase__gte')).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(page).toMatchObject({ totalCount: 1, totalCountCapped: false });
+      expect(page.items.map((m) => m.molecule_chembl_id)).toEqual(['CHEMBL25']);
+    });
 
-  it('keeps an InChIKey on the fuzzy endpoint under max_phase_min too', async () => {
-    stub({ molecules: [], page_meta: { total_count: 0 } });
-    await search('BSYNRYMUTXBXSQ-UHFFFAOYSA-N', { maxPhaseMin: 4 });
-    expect(firstUrl()).toContain('/molecule/search.json');
-    expect(firstUrl()).toContain('max_phase__gte=4');
+    it.each([
+      ['a phase below the minimum', 3, 4],
+      ['no recorded phase', null, 0],
+      ['no recorded phase, at the strictest minimum', null, 4],
+    ])('drops a record with %s as an empty page over a total of 0', async (_label, phase, min) => {
+      stub({ ...aspirinRecord, max_phase: phase });
+      const page = await search('CHEMBL25', { maxPhaseMin: min });
+      expect(new URL(firstUrl()).pathname).toBe('/chembl/api/data/molecule/CHEMBL25.json');
+      expect(page).toEqual({ items: [], totalCount: 0, totalCountCapped: false });
+    });
+
+    it('keeps a record whose phase is the minimum, a phase of 0 passing minimum 0', async () => {
+      stub({ ...aspirinRecord, max_phase: '0.0' });
+      const page = await search('CHEMBL25', { maxPhaseMin: 0 });
+      expect(page.items[0]?.max_phase).toBe(0);
+      expect(page.totalCount).toBe(1);
+    });
+
+    it('windows a passing record to an empty page over a total of 1 past offset 0', async () => {
+      stub(aspirinRecord);
+      const page = await search('CHEMBL25', { maxPhaseMin: 4, offset: 1 });
+      expect(page).toEqual({ items: [], totalCount: 1, totalCountCapped: false });
+    });
+
+    it('answers a filtered 404 as an empty page, as an unfiltered one is', async () => {
+      stub({ error_message: 'not found' }, 404);
+      const page = await search('CHEMBL999999999', { maxPhaseMin: 4 });
+      expect(page).toEqual({ items: [], totalCount: 0, totalCountCapped: false });
+    });
+
+    it('keeps a lowercase ChEMBL ID on the fuzzy endpoint, sending the filter', async () => {
+      stub({ molecules: [], page_meta: { total_count: 0 } });
+      await search('chembl553', { maxPhaseMin: 4 });
+      const url = new URL(firstUrl());
+      expect(url.pathname).toBe('/chembl/api/data/molecule/search.json');
+      expect(url.searchParams.get('q')).toBe('chembl553');
+      expect(url.searchParams.get('max_phase__gte')).toBe('4');
+    });
   });
 
   /**
@@ -858,6 +901,54 @@ describe('ChemblService.streamActivities — potency view selects the isnull fil
       expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain('pchembl_value__isnull');
     }
   });
+
+  it('selects activity_id alone on the count, whatever the filters (#78)', async () => {
+    const svc = new ChemblService(config);
+    const filters: GetActivitiesOptions[] = [
+      { targetChemblId: 'CHEMBL203' },
+      { molecule: { scope: 'family', id: 'CHEMBL941' }, standardType: 'IC50', pchemblValueMin: 6 },
+      { assayChemblId: 'CHEMBL674637', potencyView: 'null_potency' },
+    ];
+    for (const opts of filters) {
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({ activities: [], page_meta: { total_count: 7 } }),
+      );
+      expect(await svc.countActivities(opts, createMockContext({ tenantId: 'default' }))).toBe(7);
+      const params = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams;
+      expect(params.getAll('only')).toEqual(['activity_id']);
+      expect(params.get('limit')).toBe('1');
+      expect(params.has('order_by')).toBe(false);
+    }
+  });
+
+  it('cancels its request on the caller-supplied signal, not only the call context (#78)', async () => {
+    const svc = new ChemblService(config);
+    const cancel = new AbortController();
+    let sentSignal: AbortSignal | undefined;
+    fetchMock.mockImplementation(
+      (_url: string, init?: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          sentSignal = init?.signal ?? undefined;
+          sentSignal?.addEventListener('abort', () => reject(sentSignal?.reason), { once: true });
+        }),
+    );
+    const counting = svc.countActivities(
+      { targetChemblId: 'CHEMBL203' },
+      createMockContext({ tenantId: 'default' }),
+      undefined,
+      cancel.signal,
+    );
+    const outcome = counting.then(
+      () => 'resolved',
+      () => 'rejected',
+    );
+    await vi.waitFor(() => expect(sentSignal).toBeDefined());
+    expect(sentSignal?.aborted).toBe(false);
+    cancel.abort();
+    expect(await outcome).toBe('rejected');
+    expect(sentSignal?.aborted).toBe(true);
+  });
 });
 
 describe('ChemblService.streamActivities — the view page walk (#32)', () => {
@@ -1068,6 +1159,32 @@ describe('ChemblService.streamActivities — page size and start (#29, #17)', ()
     await expect(drained).rejects.toMatchObject({ name: 'AbortError' });
     expect(ids).toEqual([100, 101, 102, 103]);
   });
+
+  it('cancels the page in flight on the supplied signal (#78)', async () => {
+    fetchMock.mockImplementation(activityCorpus({ rows: [], stallAt: [0] }));
+    const svc = new ChemblService(config);
+    const cancel = new AbortController();
+    const reason = new Error('count answered zero');
+    const draining = (async () => {
+      for await (const _row of svc.streamActivities(
+        { targetChemblId: 'CHEMBL203' },
+        createMockContext({ tenantId: 'default' }),
+        undefined,
+        undefined,
+        cancel.signal,
+      )) {
+        // drain
+      }
+    })();
+    const outcome = draining.then(
+      () => 'completed',
+      () => 'cancelled',
+    );
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    cancel.abort(reason);
+    expect(await outcome).toBe('cancelled');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('ChemblService.spillActivities — the concurrent spill walk (#16)', () => {
@@ -1154,6 +1271,7 @@ describe('ChemblService.spillActivities — the concurrent spill walk (#16)', ()
 
   afterEach(() => {
     vi.useRealTimers();
+    metrics.disable();
   });
 
   it('yields the whole view once, in its total order, while pages land out of order', async () => {
@@ -1489,6 +1607,135 @@ describe('ChemblService.spillActivities — the concurrent spill walk (#16)', ()
     expect(traffic).toMatchObject({ aborted: 1, inFlight: 0, maxInFlight: 1 });
   });
 
+  /**
+   * A global MeterProvider that records what the framework pacer reports. Every
+   * request the pacer runs records one wait and moves the queue depth up and down
+   * once, so a slot check run through it would add to these beside the requests.
+   */
+  function recordPacerMetrics() {
+    const recorded = {
+      queueDepth: [] as number[],
+      sheds: [] as number[],
+      waits: [] as number[],
+    };
+    const into = (name: string) =>
+      name === 'mcp.pacer.queue_depth'
+        ? recorded.queueDepth
+        : name === 'mcp.pacer.sheds'
+          ? recorded.sheds
+          : name === 'mcp.pacer.wait'
+            ? recorded.waits
+            : [];
+    const instrument = (name: string) => ({
+      add: (value: number) => into(name).push(value),
+      record: (value: number) => into(name).push(value),
+    });
+    metrics.disable();
+    metrics.setGlobalMeterProvider({
+      getMeter: () => ({
+        createCounter: instrument,
+        createHistogram: instrument,
+        createUpDownCounter: instrument,
+      }),
+    } as unknown as MeterProvider);
+    return recorded;
+  }
+
+  it.each([
+    [2, 'a slot free for the second request', 2],
+    [1, 'no slot free for a second request', 1],
+  ])(
+    'leaves the pacer metrics to the page requests when checking for a free slot at %i page slots (%s)',
+    async (concurrency, _label, maxInFlight) => {
+      vi.useFakeTimers();
+      const recorded = recordPacerMetrics();
+      const walked = spill({
+        concurrency,
+        requestTimeoutMs: 30_000,
+        stallOnceAt: [0],
+        corpus: { latencyMs: 1_000 },
+      });
+      await vi.advanceTimersByTimeAsync(46_000);
+      const { ids, offsets, traffic } = await walked;
+      expect(ids).toEqual(idsOf(ROWS));
+      // The hung page is asked for twice either way: beside the first, or after it is cut.
+      expect(offsets).toEqual([0, 0, 4, 8, 12, 16, 20]);
+      expect(traffic.maxInFlight).toBeLessThanOrEqual(maxInFlight);
+      // One wait, and one step up and down the queue, per page request sent — none for the check.
+      expect(recorded.waits).toHaveLength(offsets.length);
+      expect(recorded.queueDepth).toEqual(offsets.flatMap(() => [1, -1]));
+      expect(recorded.sheds).toEqual([]);
+    },
+  );
+
+  it('counts a request that failed or was cancelled in the queue as gone, so a later check sees a free slot', async () => {
+    vi.useFakeTimers();
+    const recorded = recordPacerMetrics();
+    const traffic = corpusTraffic();
+    const hanging = activityCorpus({ rows: ROWS, traffic, stallAt: [0] });
+    const answering = activityCorpus({ rows: ROWS, traffic, latencyMs: 1_000 });
+    const stalling = activityCorpus({ rows: ROWS, traffic, stallAt: [0] });
+    const sentFor = new Set<string>();
+    fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+      if (input.includes('CHEMBL240') || input.includes('CHEMBL241')) return hanging(input, init);
+      // CHEMBL999 stalls its first page request only.
+      const first = input.includes('CHEMBL999') && !sentFor.has(input);
+      sentFor.add(input);
+      return (first ? stalling : answering)(input, init);
+    });
+    const svc = new ChemblService({
+      ...config,
+      requestTimeoutMs: 30_000,
+      maxPageSize: 4,
+      maxConcurrentPages: 2,
+    });
+    const drain = async (targetChemblId: string, signal?: AbortSignal) => {
+      const ids: number[] = [];
+      for await (const row of svc.spillActivities(
+        { targetChemblId },
+        createMockContext({ tenantId: 'default', ...(signal && { signal }) }),
+        {
+          deadline: new CallDeadline(45_000),
+          maxRows: 50_000,
+          onTotal: () => {},
+          onDeadline: () => {},
+        },
+      )) {
+        ids.push(row.activity_id);
+      }
+      return ids;
+    };
+    // Two hung pages hold both slots, and a third walk's page queues behind them until it is cancelled.
+    const cancelQueued = new AbortController();
+    const hung = [drain('CHEMBL240'), drain('CHEMBL241')].map((walk) =>
+      walk.catch((error: unknown) => error),
+    );
+    const queued = drain('CHEMBL203', cancelQueued.signal).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(5_000);
+    cancelQueued.abort();
+    expect(await queued).toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(46_000);
+    expect(await Promise.all(hung)).toEqual([
+      expect.objectContaining({
+        data: { reason: 'upstream_timeout', recovery: expect.anything() },
+      }),
+      expect.objectContaining({
+        data: { reason: 'upstream_timeout', recovery: expect.anything() },
+      }),
+    ]);
+    expect(traffic.inFlight).toBe(0);
+    // Everything above has settled; this walk's hung page now finds a free slot.
+    const sentBefore = viewRequests(fetchMock.mock.calls).length;
+    const walked = drain('CHEMBL999');
+    await vi.advanceTimersByTimeAsync(46_000);
+    expect(await walked).toEqual(idsOf(ROWS));
+    const pageZeroRequests = viewRequests(fetchMock.mock.calls)
+      .slice(sentBefore)
+      .filter((p) => p.get('offset') === '0');
+    expect(pageZeroRequests).toHaveLength(2);
+    expect(recorded.sheds).toEqual([]);
+  });
+
   it('gives the slot of a hung first page to the spill waiting for it', async () => {
     vi.useFakeTimers();
     const traffic = corpusTraffic();
@@ -1547,6 +1794,52 @@ describe('ChemblService.spillActivities — the concurrent spill walk (#16)', ()
     expect(traffic.maxInFlight).toBeLessThanOrEqual(2);
   });
 
+  it('ends at the budget with the rows fetched when a later page was refused and its retries never answer (#74)', async () => {
+    vi.useFakeTimers();
+    const answering = activityCorpus({ rows: ROWS, latencyMs: 100 });
+    let sentFor8 = 0;
+    fetchMock.mockImplementation((input: string, init?: RequestInit) => {
+      if (new URL(input).searchParams.get('offset') !== '8') return answering(input, init);
+      sentFor8 += 1;
+      if (sentFor8 === 1) {
+        return Promise.resolve(new Response('', { status: 429, headers: { 'Retry-After': '2' } }));
+      }
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    const svc = new ChemblService({
+      ...config,
+      requestTimeoutMs: 30_000,
+      maxPageSize: 4,
+      maxConcurrentPages: 2,
+    });
+    let deadlineHit = false;
+    const drained = (async () => {
+      const ids: number[] = [];
+      for await (const row of svc.spillActivities(
+        { targetChemblId: 'CHEMBL203' },
+        createMockContext({ tenantId: 'default' }),
+        {
+          deadline: new CallDeadline(45_000),
+          maxRows: 50_000,
+          onTotal: () => {},
+          onDeadline: () => {
+            deadlineHit = true;
+          },
+        },
+      )) {
+        ids.push(row.activity_id);
+      }
+      return ids;
+    })();
+    await vi.advanceTimersByTimeAsync(46_000);
+    // The refusal is the page's latest answer, yet the budget still ends the walk, not an error.
+    expect(await drained).toEqual(idsOf(ROWS.slice(0, 8)));
+    expect(deadlineHit).toBe(true);
+    expect(sentFor8).toBeGreaterThan(1);
+  });
+
   it.each([
     [4, 'with the window in flight'],
     [20, 'as the budget stops dispatch with the window drained'],
@@ -1560,6 +1853,38 @@ describe('ChemblService.spillActivities — the concurrent spill walk (#16)', ()
     }).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(12_000);
     expect(await walked).toMatchObject({ name: 'AbortError' });
+  });
+
+  it('cancels its first page in flight on walk.signal, sending no other page (#78)', async () => {
+    const traffic = corpusTraffic();
+    fetchMock.mockImplementation(activityCorpus({ rows: ROWS, traffic, stallAt: [0] }));
+    const svc = new ChemblService({ ...config, maxPageSize: 4, maxConcurrentPages: 2 });
+    const cancel = new AbortController();
+    const draining = (async () => {
+      for await (const _row of svc.spillActivities(
+        { targetChemblId: 'CHEMBL203' },
+        createMockContext({ tenantId: 'default' }),
+        {
+          deadline: new CallDeadline(45_000),
+          maxRows: 50_000,
+          onTotal: () => {},
+          onDeadline: () => {},
+          signal: cancel.signal,
+        },
+      )) {
+        // drain
+      }
+    })();
+    const outcome = draining.then(
+      () => 'completed',
+      () => 'cancelled',
+    );
+    await vi.waitFor(() => expect(traffic.inFlight).toBe(1));
+    cancel.abort();
+    expect(await outcome).toBe('cancelled');
+    expect(traffic.aborted).toBe(1);
+    expect(traffic.inFlight).toBe(0);
+    expect(viewRequests(fetchMock.mock.calls)).toHaveLength(1);
   });
 });
 
@@ -1959,7 +2284,7 @@ describe('ChemblService activities — only= field selection (#34)', () => {
     value: '0.041',
   });
 
-  it('names exactly the read fields on every view page — inline, cursor, and spill — and none on the count', async () => {
+  it('names exactly the read fields on every view page — inline, cursor, and spill — and activity_id alone on the count', async () => {
     const rows = Array.from({ length: 10 }, (_, i) => fullRow(1 + i, '7.00'));
     fetchMock.mockImplementation(activityCorpus({ rows }));
     const svc = new ChemblService({ ...config, maxPageSize: 4 });
@@ -1990,7 +2315,7 @@ describe('ChemblService activities — only= field selection (#34)', () => {
     const requests = fetchMock.mock.calls.map((call) => new URL(String(call[0])).searchParams);
     const [count, ...pages] = requests;
     expect(count?.has('order_by')).toBe(false);
-    expect(count?.has('only')).toBe(false);
+    expect(count?.getAll('only')).toEqual(['activity_id']);
     // 1 inline page + 2 cursor pages (offsets 4, 8) + the 3-page spill (0, 4, 8).
     expect(pages).toHaveLength(6);
     for (const params of pages) {

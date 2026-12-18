@@ -350,6 +350,45 @@ describe('chembl_search_targets — a target ID as query, and the zero-hit notic
     expect(result.lines.join('\n').match(/CHEMBL4523964/g)).toHaveLength(1);
   });
 
+  it.each([
+    ['COX\u20132', 'a Unicode en dash'],
+    ['COX\u20102', 'a Unicode hyphen'],
+    ['COX\u22122', 'a Unicode minus sign'],
+    ['COX\u20142', 'an em dash'],
+  ])('finds the COX-2 rows for %j (%s) as it does for COX-2 (#81)', async (query) => {
+    const requests = stubTargetUpstream();
+    const result = await call({ query, organism: 'Homo sapiens' });
+    expect(idsOf(result.structured.targets)).toEqual(['CHEMBL230', 'CHEMBL4523964']);
+    expect(result.structured.totalCount).toBe(2);
+    const sent = requests.flatMap(({ searchParams: p }) => [
+      p.get('pref_name__icontains'),
+      p.get(synonymContains),
+    ]);
+    // Preferred-name page, synonym page, and the overlap count (both filters) all send the folded text.
+    const folded = sent.filter((value) => value !== null);
+    expect(folded).toHaveLength(4);
+    expect(new Set(folded)).toEqual(new Set(['COX-2']));
+  });
+
+  it('sends an ASCII name query byte for byte as before and folds a non-breaking space (#81)', async () => {
+    const requests = stubTargetUpstream();
+    await call({ query: 'growth factor', organism: 'Homo sapiens' });
+    const ascii = requests.map((url) => url.search);
+    requests.length = 0;
+    await call({ query: 'growth\u00A0factor', organism: 'Homo sapiens' });
+    expect(requests.map((url) => url.search)).toEqual(ascii);
+    expect(ascii[0]).toContain('pref_name__icontains=growth+factor');
+  });
+
+  it('echoes the normalized query in the zero-hit notice and leaves gene_symbol alone (#81)', async () => {
+    stubTargetUpstream();
+    const result = await call({ query: 'ZZ\u20139', gene_symbol: 'COX\u20132' });
+    expect(result.structured.targets).toEqual([]);
+    const notice = String(result.structured.notice);
+    expect(notice).toContain('query="ZZ-9"');
+    expect(notice).toContain('gene_symbol="COX\u20132"');
+  });
+
   it.each([false, true])(
     'preserves primary rows without an upstream total (fresh: %s)',
     async (fresh) => {
@@ -1126,6 +1165,146 @@ describe('chembl_search_targets — cursor pagination', () => {
         ctx(),
       ),
     ).rejects.toMatchObject({ data: { reason: 'missing_input' } });
+  });
+});
+
+/**
+ * A capped page names `nextCursor` and never advises raising a cap (#79): the
+ * framework default dead-ends at the maximum `limit`. Each clause that applies
+ * keeps its wording, and the continuation clause comes last.
+ */
+describe('chembl_search_targets — the capped-page notice (#79)', () => {
+  const CONTINUE = (shown: number, total: number) =>
+    `Showing ${shown} of ${total}; pass nextCursor back as cursor for the next page.`;
+
+  async function call(input: Record<string, unknown>) {
+    const result = await runToolContract(chemblSearchTargets, input, {
+      context: { tenantId: 'default' },
+    });
+    expect(result.isError).toBeFalsy();
+    const lines = result.content
+      .map((b) => (b.type === 'text' ? b.text : ''))
+      .join('\n')
+      .split('\n');
+    return { structured: result.structuredContent as Record<string, unknown>, lines };
+  }
+
+  it('names nextCursor on an accession page capped at its limit, on both surfaces', async () => {
+    stubTargetCorpus(16);
+    const { structured, lines } = await call({ accession: 'P00533', limit: 5 });
+    expect(structured).toMatchObject({
+      totalCount: 16,
+      truncated: true,
+      shown: 5,
+      cap: 5,
+      notice: CONTINUE(5, 16),
+    });
+    expect(structured.nextCursor).toEqual(expect.any(String));
+    expect(lines).toContain(`> ${CONTINUE(5, 16)}`);
+    expect(JSON.stringify(structured)).not.toContain('Raise the cap');
+  });
+
+  it('names nextCursor on a max-limit page and on the cursor page after it', async () => {
+    stubTargetCorpus(250);
+    const first = await call({ accession: 'P00533', limit: 100 });
+    expect(first.structured.notice).toBe(CONTINUE(100, 250));
+    const second = await call({
+      accession: 'P00533',
+      limit: 100,
+      cursor: first.structured.nextCursor,
+    });
+    expect(second.structured.notice).toBe(CONTINUE(100, 250));
+    const last = await call({
+      accession: 'P00533',
+      limit: 100,
+      cursor: second.structured.nextCursor,
+    });
+    expect(last.structured).not.toHaveProperty('nextCursor');
+    expect(last.structured).not.toHaveProperty('notice');
+  });
+
+  it('keeps the clamp clause ahead of the continuation clause', async () => {
+    stubTargetCorpus(250);
+    const { structured } = await call({ accession: 'P00533', limit: 101 });
+    expect(structured.notice).toBe(
+      `limit 101 is above the maximum of 100, so 100 was applied. ${CONTINUE(100, 250)}`,
+    );
+  });
+
+  it('keeps the preferred-only clause ahead of the clamp and continuation clauses', async () => {
+    // Every list request fails but the preferred one, so the walk answers from preferred names alone.
+    fetchMock.mockImplementation((input: string | URL) => {
+      const params = new URL(String(input)).searchParams;
+      if (params.has(synonymContains) || params.has('only')) {
+        return Promise.resolve(jsonResponse({ error_message: 'nf' }, 404));
+      }
+      const offset = Number(params.get('offset') ?? 0);
+      const limit = Number(params.get('limit') ?? 25);
+      const targets = corpusIds(150)
+        .slice(offset, offset + limit)
+        .map((target_chembl_id) => ({ ...egfrRaw, target_chembl_id }));
+      return Promise.resolve(jsonResponse({ targets, page_meta: { total_count: 150 } }));
+    });
+    const { structured } = await call({ query: 'kinase', limit: 101 });
+    expect(structured.notice).toBe(
+      `Component synonym search was unavailable when this walk started. Results and totalCount cover preferred-name matches only. Omit cursor to retry the full search. limit 101 is above the maximum of 100, so 100 was applied. ${CONTINUE(100, 150)}`,
+    );
+  });
+
+  /**
+   * A name walk merges the preferred-name and synonym lists. Characterizes that a
+   * full walk over overlapping lists returns every page at the requested size but
+   * the last, each non-final page carrying the continuation notice, no row twice.
+   */
+  describe('across a merged name walk', () => {
+    const preferred = Array.from({ length: 7 }, (_, i) => `CHEMBL${100 + i}`);
+    const synonym = ['CHEMBL103', 'CHEMBL104', 'CHEMBL105', 'CHEMBL200', 'CHEMBL201', 'CHEMBL202'];
+    const union = [...new Set([...preferred, ...synonym])].sort();
+
+    function stubOverlappingLists(): void {
+      fetchMock.mockImplementation((input: string | URL) => {
+        const params = new URL(String(input)).searchParams;
+        const inSynonym = params.has(synonymContains);
+        const inPreferred = params.has('pref_name__icontains');
+        let ids = inSynonym && inPreferred ? preferred.filter((id) => synonym.includes(id)) : [];
+        if (inSynonym && !inPreferred) ids = [...synonym];
+        if (inPreferred && !inSynonym) ids = [...preferred];
+        ids.sort();
+        const offset = Number(params.get('offset') ?? 0);
+        const limit = Number(params.get('limit') ?? 25);
+        return Promise.resolve(
+          jsonResponse({
+            targets: ids
+              .slice(offset, offset + limit)
+              .map((target_chembl_id) => ({ ...egfrRaw, target_chembl_id })),
+            page_meta: { total_count: ids.length },
+          }),
+        );
+      });
+    }
+
+    it.each([2, 3, 4, 5])('fills every page but the last at limit %i', async (limit) => {
+      stubOverlappingLists();
+      const walked: string[] = [];
+      const sizes: number[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 12; page++) {
+        const { structured } = await call({ query: 'foo', limit, ...(cursor && { cursor }) });
+        const targets = structured.targets as { target_chembl_id: string }[];
+        sizes.push(targets.length);
+        walked.push(...idsOf(targets));
+        cursor = structured.nextCursor as string | undefined;
+        if (cursor) {
+          expect(structured.notice).toBe(CONTINUE(limit, union.length));
+        } else {
+          expect(structured).not.toHaveProperty('notice');
+          break;
+        }
+      }
+      expect(cursor).toBeUndefined();
+      expect(walked).toEqual(union);
+      for (const size of sizes.slice(0, -1)) expect(size).toBe(limit);
+    });
   });
 });
 

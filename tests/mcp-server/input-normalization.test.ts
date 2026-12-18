@@ -29,6 +29,7 @@ import {
   optionalChemblIdListInput,
   optionalCodeInput,
 } from '@/mcp-server/input-normalization.js';
+import { normalizeSearchText } from '@/services/chembl/search-text.js';
 
 const CHEMBL_ID_FORMS = ['CHEMBL941', 'chembl941', 'ChEmBl941', '  CHEMBL941  ', '\tchembl941\n'];
 const NOT_CHEMBL_IDS = [
@@ -311,6 +312,13 @@ describe('pattern timing', () => {
     ['one long line ending in a break', (n) => `${'§1 x'.repeat(n / 4)}\ny`],
     ['breaks throughout', (n) => `a${'  \r\n'.repeat(n / 4)}b`],
   ];
+  /** Search text folded to ASCII punctuation before a disease or target filter is built (#81). */
+  const SEARCH_TEXT_SHAPES: Array<[string, (n: number) => string]> = [
+    ['one long line ending in a break', (n) => `${'\u2013 x\u00A0'.repeat(n / 4)}\ny`],
+    ['breaks throughout', (n) => `a${'  \r\n'.repeat(n / 4)}b`],
+    ['an opener run with no closer', (n) => '\u201C'.repeat(n)],
+  ];
+  const SEARCH_TEXT_ROUTE = { test: (text: string) => normalizeSearchText(text) !== text };
   const TARGET_QUERY_ROUTE = { test: (query: string) => isChemblId(query.toUpperCase()) };
   const ROWS = [
     ...ID_SHAPES.map(([shape, build]) => ['CHEMBL_ID_INPUT', shape, CHEMBL_ID_INPUT, build]),
@@ -336,6 +344,12 @@ describe('pattern timing', () => {
       'isChemblId(query.toUpperCase())',
       shape,
       TARGET_QUERY_ROUTE,
+      build,
+    ]),
+    ...SEARCH_TEXT_SHAPES.map(([shape, build]) => [
+      'normalizeSearchText',
+      shape,
+      SEARCH_TEXT_ROUTE,
       build,
     ]),
   ] as Array<[string, string, Pick<RegExp, 'test'>, (n: number) => string]>;

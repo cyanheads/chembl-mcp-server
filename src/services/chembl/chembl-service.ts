@@ -41,6 +41,7 @@ import type {
   DrugInfo,
   DrugReference,
   ExactStructureMiss,
+  FamilyForm,
   GetActivitiesOptions,
   Indication,
   ListFailure,
@@ -357,9 +358,45 @@ interface JsonRead {
   /** How many attempts may follow the first. */
   maxRetries: number;
   operation: string;
+  /**
+   * The rate limit ChEMBL's latest HTTP response to this read was, kept while a
+   * failure is dropped for the request still running beside it, or the read's
+   * retries and budget run out unanswered. See {@link noteHttpFailure}.
+   */
+  rateLimit?: McpError | undefined;
   reqCtx: RequestContext;
   request: JsonFetchOptions;
   url: string;
+}
+
+/**
+ * Records what a request's failure says of the read's latest HTTP response: a 429
+ * becomes the read's {@link JsonRead.rateLimit}, any other failure that carries an
+ * HTTP status clears it. A failure with no response (a timeout, a dropped
+ * connection, the deadline's abort) leaves it alone, so only an answer from ChEMBL
+ * moves it.
+ */
+function noteHttpFailure(read: JsonRead, error: unknown): void {
+  if (!(error instanceof McpError)) return;
+  if (error.code === JsonRpcErrorCode.RateLimited) read.rateLimit = error;
+  else if (typeof error.data?.statusCode === 'number') read.rateLimit = undefined;
+}
+
+/**
+ * The failure of a read that ended unanswered while ChEMBL's latest HTTP response
+ * to it was a 429: the rate limit, which names the wait the caller needs, in place
+ * of the timeout that only says the budget ran out. The ending stays on `cause`, so
+ * {@link isRetryBudgetStop} still reads it. Any other failure, a definitive
+ * response included, passes through.
+ */
+function rateLimitInPlaceOfTimeout(error: unknown, read: JsonRead): unknown {
+  const { rateLimit } = read;
+  if (!rateLimit || !(error instanceof McpError) || error.code !== JsonRpcErrorCode.Timeout) {
+    return error;
+  }
+  return new McpError(JsonRpcErrorCode.RateLimited, rateLimit.message, rateLimit.data, {
+    cause: error,
+  });
 }
 
 /**
@@ -367,14 +404,19 @@ interface JsonRead {
  * stopping its ladder for the call's budget: at the expiry, or before an
  * exponential backoff that would outlast what is left. Either way the attempt's
  * error is replaced by a `retry_deadline_exceeded` timeout, which
- * {@link sanitizeUpstreamError} keeps on `cause`. The second case lands while the
- * budget still has time left, so {@link CallDeadline.expired} alone misses it. A
- * `Retry-After` wait that would outlast the budget is not one: `withRetry`
- * rethrows the attempt's own error for it.
+ * {@link sanitizeUpstreamError} keeps on `cause`, one level further down when a
+ * rate limit stands in for the timeout ({@link ChemblService.fetchJson}). The
+ * first case lands while the budget still has time left, so
+ * {@link CallDeadline.expired} alone misses it. A `Retry-After` wait that would
+ * outlast the budget is not one: `withRetry` rethrows the attempt's own error for it.
  */
 function isRetryBudgetStop(error: unknown): boolean {
-  const stop = error instanceof Error ? error.cause : undefined;
-  return stop instanceof McpError && stop.data?.reason === 'retry_deadline_exceeded';
+  let cause = error instanceof Error ? error.cause : undefined;
+  while (cause instanceof McpError) {
+    if (cause.data?.reason === 'retry_deadline_exceeded') return true;
+    cause = cause.cause;
+  }
+  return false;
 }
 
 /** Raw upstream molecule record (sparse — every field may be absent). */
@@ -421,10 +463,35 @@ const FORM_FLAG_FIELDS = Object.keys({
   withdrawn_flag: true,
 } satisfies Record<keyof RawFormFlags, true>);
 
+/** The fields a family listing names beyond the flags when the caller asks for the forms themselves. */
+type RawFormIdentity = Pick<
+  RawMolecule,
+  'first_approval' | 'max_phase' | 'molecule_chembl_id' | 'pref_name'
+>;
+
+/** Every key of {@link RawFormIdentity}, tied to it both ways as {@link FORM_FLAG_FIELDS} is. */
+const FORM_IDENTITY_FIELDS = Object.keys({
+  first_approval: true,
+  max_phase: true,
+  molecule_chembl_id: true,
+  pref_name: true,
+} satisfies Record<keyof RawFormIdentity, true>);
+
 /** One form's regulatory flags, as {@link ChemblService.getDrugInfo} folds them across a family. */
 interface FormFlags {
   black_box_warning: boolean | null;
   withdrawn: boolean | null;
+}
+
+/**
+ * One row of the family listing: the flags, plus the identity fields — all `null`
+ * when the request did not name them ({@link FORM_IDENTITY_FIELDS}).
+ */
+interface FamilyFormRead extends FormFlags {
+  first_approval: number | null;
+  max_phase: number | null;
+  molecule_chembl_id: string | null;
+  pref_name: string | null;
 }
 
 /**
@@ -443,6 +510,43 @@ function normalizeFormFlags(raw: RawFormFlags): FormFlags {
     black_box_warning: toFlagOrNull(raw.black_box_warning),
     withdrawn: toFlagOrNull(raw.withdrawn_flag),
   };
+}
+
+function normalizeFamilyFormRead(raw: RawFormFlags & RawFormIdentity): FamilyFormRead {
+  return {
+    ...normalizeFormFlags(raw),
+    first_approval: toNumberOrNull(raw.first_approval),
+    max_phase: toNumberOrNull(raw.max_phase),
+    molecule_chembl_id: toStringOrNull(raw.molecule_chembl_id),
+    pref_name: toStringOrNull(raw.pref_name),
+  };
+}
+
+/** The numeric part of a ChEMBL ID, which orders `CHEMBL999` before `CHEMBL6068008`. */
+const chemblIdNumber = (id: string) => Number.parseInt(id.replace(/\D/g, ''), 10);
+
+/**
+ * A family's member forms: the queried form's own record (the anchor, which wins
+ * when the family read returned it too) merged by ID with the forms the read
+ * returned. The parent comes first, then ascending ChEMBL ID. A row the read
+ * returned without an ID is dropped, since it could not be told from another.
+ */
+function mergeFamilyForms(
+  queried: FamilyForm,
+  read: readonly FamilyFormRead[],
+  parentChemblId: string,
+): FamilyForm[] {
+  const byId = new Map<string, FamilyForm>([[queried.molecule_chembl_id, queried]]);
+  for (const row of read) {
+    const { molecule_chembl_id: id, ...rest } = row;
+    if (id !== null && !byId.has(id)) byId.set(id, { molecule_chembl_id: id, ...rest });
+  }
+  const rank = (form: FamilyForm) => (form.molecule_chembl_id === parentChemblId ? 0 : 1);
+  return [...byId.values()].sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      chemblIdNumber(a.molecule_chembl_id) - chemblIdNumber(b.molecule_chembl_id),
+  );
 }
 
 /**
@@ -818,6 +922,84 @@ const DOCUMENT_LOOKUP: ChemblIdLookup<'document', RawDocument, Document> = {
 };
 
 /**
+ * The top-level fields of a raw molecule record {@link normalizeMolecule} reads
+ * from a list or by-resource answer: {@link RawMolecule} less `similarity`, which
+ * only the similarity endpoint sends, and the form flags and approval year the
+ * drug-info reads take.
+ */
+type RawMoleculeRow = Omit<
+  RawMolecule,
+  'black_box_warning' | 'first_approval' | 'similarity' | 'withdrawn_flag'
+>;
+
+/**
+ * Every key of {@link RawMoleculeRow}, tied to it both ways by `satisfies`, as
+ * {@link ASSAY_FIELD_SET} is to {@link RawAssay}. ChEMBL returns a nested object
+ * (`molecule_structures`, `molecule_properties`, `molecule_hierarchy`) whole
+ * whatever dotted `only=` name asks for, so only top-level names go out.
+ */
+const MOLECULE_FIELD_SET = {
+  max_phase: true,
+  molecule_chembl_id: true,
+  molecule_hierarchy: true,
+  molecule_properties: true,
+  molecule_structures: true,
+  molecule_type: true,
+  pref_name: true,
+} satisfies Record<keyof RawMoleculeRow, true>;
+
+/** The raw molecule fields a lookup requests, in {@link RawMoleculeRow} order. */
+export const MOLECULE_FIELDS: readonly string[] = Object.keys(MOLECULE_FIELD_SET);
+
+/**
+ * One raw molecule record as the flat domain {@link Molecule}. The one place the
+ * parent rule lives ({@link Molecule.parent_chembl_id}): every molecule surface and
+ * both family-keyed reads (drug info, bioactivities across alternate forms) take
+ * the parent from here.
+ */
+export function normalizeMolecule(raw: RawMolecule): Molecule {
+  const structures = raw.molecule_structures ?? {};
+  const props = raw.molecule_properties ?? {};
+  const moleculeChemblId = raw.molecule_chembl_id ?? '';
+  const molecule: Molecule = {
+    molecule_chembl_id: moleculeChemblId,
+    parent_chembl_id: toStringOrNull(raw.molecule_hierarchy?.parent_chembl_id) ?? moleculeChemblId,
+    pref_name: toStringOrNull(raw.pref_name),
+    canonical_smiles: toStringOrNull(structures.canonical_smiles),
+    standard_inchi_key: toStringOrNull(structures.standard_inchi_key),
+    full_molformula: toStringOrNull(props.full_molformula),
+    mw_freebase: toNumberOrNull(props.mw_freebase),
+    alogp: toNumberOrNull(props.alogp),
+    num_ro5_violations: toNumberOrNull(props.num_ro5_violations),
+    qed_weighted: toNumberOrNull(props.qed_weighted),
+    max_phase: toNumberOrNull(raw.max_phase),
+    molecule_type: toStringOrNull(raw.molecule_type),
+  };
+  // Only the similarity endpoint supplies a Tanimoto percent; every other
+  // search mode omits the key, so absent stays absent rather than becoming null.
+  if (raw.similarity != null) {
+    molecule.similarity = toNumberOrNull(raw.similarity);
+  }
+  return molecule;
+}
+
+/**
+ * The local `max_phase_min` check for a by-resource record, which has no filter
+ * of its own: a recorded phase at or above `min`. A null phase never passes, even
+ * at 0; no `min` keeps every record.
+ */
+export function passesMaxPhaseMin(molecule: Molecule, min: number | undefined): boolean {
+  return min === undefined || (molecule.max_phase !== null && molecule.max_phase >= min);
+}
+
+const MOLECULE_LOOKUP: ChemblIdLookup<'molecule', RawMolecule, Molecule> = {
+  entity: 'molecule',
+  fields: MOLECULE_FIELDS,
+  normalize: normalizeMolecule,
+  operation: 'ChemblService.getMolecules',
+};
+
+/**
  * The ChEMBL upstream client. Holds the resolved config values and the spill-page
  * limiter; methods take the handler `Context` for correlated logging,
  * cancellation, and retry bindings, and an optional {@link CallDeadline} a caller
@@ -835,6 +1017,12 @@ export class ChemblService {
    * sets only `maxConcurrent`, so it arms no timer and needs no teardown.
    */
   private readonly pagePacer: Pacer;
+  /**
+   * Requests this service has handed `pagePacer` that have not settled, queued or
+   * running. The pacer is this service's alone and has no way to ask for a free slot
+   * without recording a request, so {@link hasFreePageSlot} reads this instead.
+   */
+  private pacedRequests = 0;
 
   constructor(config: ServerConfig) {
     // Strip a trailing slash so URL joins are predictable.
@@ -887,7 +1075,12 @@ export class ChemblService {
    * `Retry-After` wait that would outlast the budget rethrows the attempt's own
    * error instead (e.g. `rate_limited`), since waiting out the window the upstream
    * named is still the caller's move, unless the attempt's other request is still
-   * running: the outcome of that one then stands.
+   * running: the outcome of that one then stands. When that outcome is the read
+   * running out of time with no answer, and ChEMBL's latest HTTP response to the
+   * read was a 429 (a second request's, dropped while the first ran on, included),
+   * the read fails as that `rate_limited` rather than as the timeout
+   * ({@link rateLimitInPlaceOfTimeout}); a definitive response still settles the call
+   * as itself.
    *
    * {@link runAttempt} runs each attempt: one request, or two side by side once the
    * budget has no room for another full attempt, which `hedge: false` and
@@ -952,7 +1145,9 @@ export class ChemblService {
       });
     } catch (err) {
       ctx.signal.throwIfAborted();
-      throw sanitizeUpstreamError(err, operation, { structureQuery: request.structureQuery });
+      throw sanitizeUpstreamError(rateLimitInPlaceOfTimeout(err, read), operation, {
+        structureQuery: request.structureQuery,
+      });
     }
   }
 
@@ -991,13 +1186,13 @@ export class ChemblService {
             if (running === 0 || !isTransient(error)) reject(error);
           });
         };
-        const startSecond = async () => {
-          if (request.paced && !(await this.hasFreePageSlot())) {
+        const startSecond = () => {
+          // A deadline or caller abort can land in the same tick as the timer.
+          if (attempt.aborted) return;
+          if (request.paced && !this.hasFreePageSlot()) {
             reject(timeout('The request timed out with no page slot free for a second one.'));
             return;
           }
-          // The attempt can settle while the slot is checked.
-          if (attempt.aborted) return;
           read.doubled = true;
           race(
             withRetry(({ signal }) => ask(signal), {
@@ -1028,12 +1223,13 @@ export class ChemblService {
                 signal,
                 headers: { Accept: 'application/json', 'User-Agent': 'chembl-mcp-server' },
               },
-            );
+            ).catch((error: unknown) => {
+              noteHttpFailure(read, error);
+              throw error;
+            });
             return (await response.json()) as T;
           };
-          const body = await (request.paced
-            ? this.pagePacer.run(send, { signal: askSignal })
-            : send(askSignal));
+          const body = await (request.paced ? this.runPaced(send, askSignal) : send(askSignal));
           return { body, tookMs: Date.now() - startedAt };
         };
         race(
@@ -1050,9 +1246,26 @@ export class ChemblService {
     }
   }
 
-  /** Whether a page request sent now would go out without queueing: an empty task runs only if it need not wait. */
-  private hasFreePageSlot(): Promise<boolean> {
-    return this.pagePacer.run(async () => true, { maxWaitMs: 0 }).catch(() => false);
+  /** Run `task` on the spill-page limiter, counted in {@link pacedRequests} from the queue to its settling, cancelled while queued included. */
+  private async runPaced<R>(
+    task: (signal: AbortSignal) => Promise<R>,
+    signal: AbortSignal,
+  ): Promise<R> {
+    this.pacedRequests += 1;
+    try {
+      return await this.pagePacer.run(task, { signal });
+    } finally {
+      this.pacedRequests -= 1;
+    }
+  }
+
+  /**
+   * Whether a page request sent now would take a slot without queueing. Reads
+   * {@link pacedRequests} rather than probing the limiter, since the limiter
+   * records any task it is handed in its wait, queue-depth, and shed metrics.
+   */
+  private hasFreePageSlot(): boolean {
+    return this.pacedRequests < this.maxConcurrentPages;
   }
 
   /** {@link fetchJson} for a list or search route: a 404 fails as the outage it is ({@link listRouteFailure}). */
@@ -1170,18 +1383,16 @@ export class ChemblService {
    * Name / ChEMBL ID / InChIKey search, routed by the shape of the query.
    *
    * A canonical ChEMBL ID or an InChIKey in any letter case goes
-   * to {@link lookupMoleculeByIdentifier}. Everything else goes to the ChEMBL
-   * Elasticsearch-backed `/molecule/search` endpoint, which matches names,
-   * synonyms, and IDs in one query. Routing identifiers away from it is what
-   * makes the count honest: an InChIKey there ranks its one real hit first and
-   * then pads with unrelated compounds, reporting the 10000 `max_result_window`
-   * as the total.
-   *
-   * `max_phase_min` keeps even an exact-shaped query on the fuzzy path. The
-   * filter belongs to the search endpoint; the by-resource lookup is a fetch, and
-   * routing a filtered query there would stake the filter on undocumented
-   * behavior of that route — silently returning an unfiltered record if it ever
-   * stopped applying it. Dropping a caller's filter is the failure to avoid.
+   * to {@link lookupMoleculeByIdentifier}, with or without `max_phase_min`.
+   * Everything else goes to the ChEMBL Elasticsearch-backed `/molecule/search`
+   * endpoint, which matches names, synonyms, and IDs in one query. Routing
+   * identifiers away from it is what makes the count honest: an InChIKey there
+   * ranks its one real hit first and then pads with unrelated compounds,
+   * reporting the 10000 `max_result_window` as the total, and a ChEMBL ID returns
+   * its salts beside it. The by-resource lookup is a fetch with no filter of its
+   * own, so `max_phase_min` is checked here against the record's own phase
+   * ({@link passesMaxPhaseMin}) and never sent upstream. A lowercase ChEMBL ID
+   * stays a name query.
    *
    * `opts.offset` is the caller's window into the match set — the tool derives it
    * from a redeemed pagination cursor. Validate it before it gets here: ChEMBL
@@ -1198,10 +1409,7 @@ export class ChemblService {
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
   ): Promise<MoleculePage> {
-    if (
-      opts.maxPhaseMin === undefined &&
-      (CHEMBL_ID.test(opts.query) || INCHI_KEY.test(opts.query))
-    ) {
+    if (CHEMBL_ID.test(opts.query) || INCHI_KEY.test(opts.query)) {
       return await this.lookupMoleculeByIdentifier(opts, ctx, deadline);
     }
     const params: Record<string, string | number | undefined> = {
@@ -1220,7 +1428,7 @@ export class ChemblService {
       ctx,
       deadline,
     );
-    const items = (raw.molecules ?? []).map((m) => this.normalizeMolecule(m));
+    const items = (raw.molecules ?? []).map((m) => normalizeMolecule(m));
     const totalCount = raw.page_meta?.total_count ?? items.length;
     return { items, totalCount, totalCountCapped: totalCount === NAME_SEARCH_CEILING };
   }
@@ -1237,6 +1445,9 @@ export class ChemblService {
    * the tool's empty-result notice fires exactly as it does for a fuzzy search
    * with no hits. Any other failure is a real one and still propagates.
    *
+   * `opts.maxPhaseMin` is checked on the record ({@link passesMaxPhaseMin}): one
+   * it drops is an empty page over a total of 0, the same miss.
+   *
    * The hit is the entire result set, so the caller's window is applied to a
    * one-row list: the record at offset 0, an empty page over a total of 1 past
    * it. That reads as an exhausted walk instead of serving the same record again
@@ -1250,9 +1461,10 @@ export class ChemblService {
     const offset = opts.offset ?? 0;
     try {
       const molecule = await this.getMolecule(opts.query.toUpperCase(), ctx, deadline);
+      const kept = passesMaxPhaseMin(molecule, opts.maxPhaseMin);
       return {
-        items: [molecule].slice(offset, offset + opts.limit),
-        totalCount: 1,
+        items: (kept ? [molecule] : []).slice(offset, offset + opts.limit),
+        totalCount: kept ? 1 : 0,
         totalCountCapped: false,
       };
     } catch (err) {
@@ -1351,9 +1563,8 @@ export class ChemblService {
     // Exact match returns a single molecule object (top-level molecule_chembl_id),
     // not a list envelope. Wrap it so the row is surfaced.
     if (raw.molecules === undefined && raw.molecule_chembl_id !== undefined) {
-      const hit = this.normalizeMolecule(raw);
-      const min = opts.maxPhaseMin;
-      const kept = min === undefined || (hit.max_phase !== null && hit.max_phase >= min);
+      const hit = normalizeMolecule(raw);
+      const kept = passesMaxPhaseMin(hit, opts.maxPhaseMin);
       const offset = opts.offset ?? 0;
       return {
         items: (kept ? [hit] : []).slice(offset, offset + opts.limit),
@@ -1362,7 +1573,7 @@ export class ChemblService {
       };
     }
 
-    const items = (raw.molecules ?? []).map((m) => this.normalizeMolecule(m));
+    const items = (raw.molecules ?? []).map((m) => normalizeMolecule(m));
     const totalCount = raw.page_meta?.total_count ?? items.length;
     return {
       items,
@@ -1473,7 +1684,7 @@ export class ChemblService {
   ): Promise<Molecule> {
     const url = this.buildUrl(`molecule/${encodeURIComponent(id)}`, {});
     const raw = await this.fetchJson<RawMolecule>(url, 'ChemblService.getMolecule', ctx, deadline);
-    return this.normalizeMolecule(raw);
+    return normalizeMolecule(raw);
   }
 
   /** The molecule record with its own approval year and flags — the anchor of {@link getDrugInfo}. */
@@ -1492,40 +1703,21 @@ export class ChemblService {
     return {
       firstApproval: toNumberOrNull(raw.first_approval),
       flags: normalizeFormFlags(raw),
-      molecule: this.normalizeMolecule(raw),
+      molecule: normalizeMolecule(raw),
     };
   }
 
   /**
-   * The one place the parent rule lives ({@link Molecule.parent_chembl_id}): every
-   * molecule surface and both family-keyed reads (drug info, bioactivities across
-   * alternate forms) take the parent from here.
+   * Look molecules up by ChEMBL molecule ID: one `/molecule.json` request,
+   * {@link lookupByChemblIds}. Records come back unfiltered; the caller applies any
+   * `max_phase_min` with {@link passesMaxPhaseMin}.
    */
-  private normalizeMolecule(raw: RawMolecule): Molecule {
-    const structures = raw.molecule_structures ?? {};
-    const props = raw.molecule_properties ?? {};
-    const moleculeChemblId = raw.molecule_chembl_id ?? '';
-    const molecule: Molecule = {
-      molecule_chembl_id: moleculeChemblId,
-      parent_chembl_id:
-        toStringOrNull(raw.molecule_hierarchy?.parent_chembl_id) ?? moleculeChemblId,
-      pref_name: toStringOrNull(raw.pref_name),
-      canonical_smiles: toStringOrNull(structures.canonical_smiles),
-      standard_inchi_key: toStringOrNull(structures.standard_inchi_key),
-      full_molformula: toStringOrNull(props.full_molformula),
-      mw_freebase: toNumberOrNull(props.mw_freebase),
-      alogp: toNumberOrNull(props.alogp),
-      num_ro5_violations: toNumberOrNull(props.num_ro5_violations),
-      qed_weighted: toNumberOrNull(props.qed_weighted),
-      max_phase: toNumberOrNull(raw.max_phase),
-      molecule_type: toStringOrNull(raw.molecule_type),
-    };
-    // Only the similarity endpoint supplies a Tanimoto percent; every other
-    // search mode omits the key, so absent stays absent rather than becoming null.
-    if (raw.similarity != null) {
-      molecule.similarity = toNumberOrNull(raw.similarity);
-    }
-    return molecule;
+  async getMolecules(
+    ids: readonly string[],
+    ctx: Context,
+    deadline = new CallDeadline(CALL_DEADLINE_MS),
+  ): Promise<BatchLookup<Molecule>> {
+    return await this.lookupByChemblIds(MOLECULE_LOOKUP, ids, ctx, deadline);
   }
 
   // --- Targets -----------------------------------------------------------
@@ -1771,7 +1963,8 @@ export class ChemblService {
    * Build the shared Django-style filter params for an activity query from the
    * caller's options. The page walks ({@link activityPageUrl}) and
    * {@link countActivities} (honest total) start here; a page layers on the
-   * ordering + pchembl_value presence filter, the count layers on `limit: 1`.
+   * ordering + pchembl_value presence filter, the count layers on `limit: 1` and
+   * `only=activity_id`.
    */
   private activityFilterParams(
     opts: GetActivitiesOptions,
@@ -1801,24 +1994,34 @@ export class ChemblService {
    * Count measurements matching the caller's filters via `page_meta.total_count`,
    * WITHOUT the pchembl_value presence filter {@link streamActivities} applies — so
    * the result is the honest full total (measurements with AND without a derivable
-   * pchembl_value). One `limit: 1` request; only `page_meta` is read. The handler
-   * reports this as `totalCount`, so the preview's potency filter never silently
-   * redefines what the total represents. The `/activity` list answers no match
-   * with an empty page, so a 404 fails as `upstream_unavailable`
-   * ({@link listRouteFailure}).
+   * pchembl_value). One `limit: 1` request selecting `activity_id` alone, since
+   * only `page_meta` is read. The handler reports this as `totalCount`, so the
+   * preview's potency filter never silently redefines what the total represents.
+   * The `/activity` list answers no match with an empty page, so a 404 fails as
+   * `upstream_unavailable` ({@link listRouteFailure}). The request sits outside the
+   * spill-page limiter and runs beside the page walk, so `signal` (replacing
+   * `ctx.signal`) lets the caller cancel it when the walk fails.
    */
   async countActivities(
     opts: GetActivitiesOptions,
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
+    signal?: AbortSignal,
   ): Promise<number> {
     const url = this.buildUrl('activity', {
       ...this.activityFilterParams(opts),
       limit: 1,
       offset: 0,
+      only: 'activity_id',
     });
     const operation = 'ChemblService.countActivities';
-    const raw = await this.fetchList<{ page_meta?: RawPageMeta }>(url, operation, ctx, deadline);
+    const raw = await this.fetchList<{ page_meta?: RawPageMeta }>(
+      url,
+      operation,
+      ctx,
+      deadline,
+      signal && { signal },
+    );
     return raw.page_meta?.total_count ?? 0;
   }
 
@@ -1875,8 +2078,8 @@ export class ChemblService {
    * `[offset, offset + pageSize)`, and the {@link ACTIVITY_FIELDS} selection. A
    * function of its arguments alone, so every walk over a view requests exactly the
    * same pages whatever order it issues them in. The inline page, cursor pages,
-   * and every spill page are built here; the count reads only `page_meta` and
-   * selects nothing.
+   * and every spill page are built here; the count ({@link countActivities})
+   * reads only `page_meta` and selects `activity_id` alone.
    */
   private activityPageUrl(opts: GetActivitiesOptions, offset: number, pageSize: number): string {
     const nullPotency = opts.potencyView === 'null_potency';
@@ -1953,13 +2156,16 @@ export class ChemblService {
    * merged (see {@link PotencyView}). The first page's `page_meta.total_count` is
    * reported via the `onTotal` callback — this is the count of the *selected
    * view*, not the full match count; the handler sources the honest total from
-   * {@link countActivities}.
+   * {@link countActivities}, or from this view total when a `pchembl_value`
+   * floor makes the two equal. `signal` replaces `ctx.signal` for a caller that
+   * cancels the stream while a request is in flight.
    */
   async *streamActivities(
     opts: GetActivitiesOptions,
     ctx: Context,
     onTotal?: (total: number) => void,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
+    signal?: AbortSignal,
   ): AsyncGenerator<Activity> {
     const pageSize = Math.min(opts.pageSize ?? this.maxPageSize, this.maxPageSize);
     let offset = opts.offset ?? 0;
@@ -1972,6 +2178,7 @@ export class ChemblService {
         ctx,
         deadline,
         'ChemblService.streamActivities',
+        signal && { signal },
       );
       if (first) onTotal?.(total);
       for (const row of rows) {
@@ -2009,7 +2216,9 @@ export class ChemblService {
    * included, a 404 as `upstream_unavailable`), and a caller abort throws its
    * reason, however the walk was ending.
    * A consumer that stops pulling early must call `return()` so in-flight pages
-   * are released.
+   * are released; `walk.signal` cancels the pages in flight from outside, which
+   * `return()` cannot do while the generator is awaiting one (the walk then throws
+   * the cancellation).
    */
   async *spillActivities(
     opts: GetActivitiesOptions,
@@ -2019,11 +2228,15 @@ export class ChemblService {
       maxRows: number;
       onTotal: (total: number) => void;
       onDeadline: () => void;
+      signal?: AbortSignal;
     },
   ): AsyncGenerator<Activity> {
     const pageSize = this.maxPageSize;
     const abandon = new AbortController();
-    const request = { paced: true, signal: AbortSignal.any([ctx.signal, abandon.signal]) };
+    const request = {
+      paced: true,
+      signal: AbortSignal.any([ctx.signal, abandon.signal, ...(walk.signal ? [walk.signal] : [])]),
+    };
     /** How long the latest page to land took on the request that answered it, queueing included. */
     let latestPageMs = 0;
     const fetchPage = (offset: number) =>
@@ -2332,26 +2545,29 @@ export class ChemblService {
   /**
    * The flags of every form filed under `parentChemblId`, the parent's own
    * included, in one request that names only the fields {@link foldFamilyFlags}
-   * reads. A molecule ChEMBL records no hierarchy for matches no form;
+   * reads — plus the forms' identity fields ({@link FORM_IDENTITY_FIELDS}) when
+   * `withIdentity`, which {@link getDrugInfo} sets only for a caller who asked to
+   * see the forms. A molecule ChEMBL records no hierarchy for matches no form;
    * {@link getDrugInfo} folds the queried record in either way.
    */
   private async getFamilyFlags(
     parentChemblId: string,
     ctx: Context,
     deadline: CallDeadline,
-  ): Promise<ListPage<FormFlags>> {
+    withIdentity: boolean,
+  ): Promise<ListPage<FamilyFormRead>> {
     const url = this.buildUrl('molecule', {
       molecule_hierarchy__parent_chembl_id: parentChemblId,
-      only: FORM_FLAG_FIELDS.join(','),
+      only: (withIdentity ? [...FORM_FLAG_FIELDS, ...FORM_IDENTITY_FIELDS] : FORM_FLAG_FIELDS).join(
+        ',',
+      ),
       limit: this.maxPageSize,
     });
-    const raw = await this.fetchJson<{ molecules?: RawFormFlags[]; page_meta?: RawPageMeta }>(
-      url,
-      'ChemblService.getFamilyFlags',
-      ctx,
-      deadline,
-    );
-    const items = (raw.molecules ?? []).map(normalizeFormFlags);
+    const raw = await this.fetchJson<{
+      molecules?: Array<RawFormFlags & RawFormIdentity>;
+      page_meta?: RawPageMeta;
+    }>(url, 'ChemblService.getFamilyFlags', ctx, deadline);
+    const items = (raw.molecules ?? []).map(normalizeFamilyFormRead);
     return {
       items,
       rowCount: items.length,
@@ -2432,6 +2648,10 @@ export class ChemblService {
    * parent's approved drug — the reason {@link getIndications} keeps each form's
    * own phase.
    *
+   * With `includeFamilyForms` the family read names the forms' identity fields
+   * too, and the forms it returns come back as `family_forms` with the read's
+   * status ({@link mergeFamilyForms}) — the same one request, no other.
+   *
    * A list missing from `sections` is counted rather than read
    * ({@link countFamilyRows}), concurrently with the others and on the same
    * deadline, so it reports through the same statuses as a list read in full. The
@@ -2443,10 +2663,12 @@ export class ChemblService {
     ctx: Context,
     {
       deadline = new CallDeadline(CALL_DEADLINE_MS),
+      includeFamilyForms = false,
       indicationPhaseMin,
       sections = new Set(DRUG_INFO_SECTIONS),
     }: {
       deadline?: CallDeadline;
+      includeFamilyForms?: boolean | undefined;
       indicationPhaseMin?: number | undefined;
       sections?: ReadonlySet<DrugInfoSection>;
     } = {},
@@ -2466,7 +2688,7 @@ export class ChemblService {
       list('mechanisms', () => this.getMechanisms(parent, ctx, deadline)),
       list('indications', () => this.getIndications(parent, ctx, deadline, indicationPhaseMin)),
       list('warnings', () => this.getWarnings(parent, ctx, deadline)),
-      this.getFamilyFlags(parent, ctx, deadline),
+      this.getFamilyFlags(parent, ctx, deadline, includeFamilyForms),
     ]);
     ctx.signal.throwIfAborted();
 
@@ -2490,6 +2712,19 @@ export class ChemblService {
     );
     const familyList = this.settleList(familyForms, 'ChemblService.getFamilyFlags', ctx);
     const family = foldFamilyFlags([flags, ...familyList.items], familyList.status === 'complete');
+    const forms = includeFamilyForms
+      ? mergeFamilyForms(
+          {
+            molecule_chembl_id: molecule.molecule_chembl_id,
+            pref_name: molecule.pref_name,
+            max_phase: molecule.max_phase,
+            first_approval: firstApproval,
+            ...flags,
+          },
+          familyList.items,
+          parent,
+        )
+      : undefined;
 
     return {
       molecule_chembl_id: molecule.molecule_chembl_id,
@@ -2514,6 +2749,18 @@ export class ChemblService {
       warnings_status: warningList.status,
       warnings_total_count: warningList.totalCount,
       warnings_failure: warningList.failure,
+      ...(forms && {
+        family_forms: forms,
+        family_forms_status: familyList.status,
+        // A complete read counts the merged forms, the queried one included; a failed one knows no total.
+        family_forms_total_count:
+          familyList.status === 'complete'
+            ? forms.length
+            : familyList.status === 'truncated'
+              ? familyList.totalCount
+              : null,
+        family_forms_failure: familyList.failure,
+      }),
     };
   }
 

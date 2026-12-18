@@ -24,6 +24,7 @@ import {
   drugFamilyUpstream,
   GEFITINIB,
   IMATINIB,
+  OSIMERTINIB,
   RAPACURONIUM,
   ROFECOXIB,
   ROSIGLITAZONE,
@@ -1581,6 +1582,211 @@ describe("chembl_get_drug_info — the family's withdrawal, boxed warning, and w
     }
     // A reader percent-encodes what a URL cannot hold, exactly as encodeURI does.
     expect(destinations).toEqual([plainUrl, encodeURI(hostileUrl)]);
+  });
+});
+
+describe('chembl_get_drug_info — include_family_forms (#85)', () => {
+  const FAMILY_ONLY = 'only=black_box_warning%2Cwithdrawn_flag';
+  const FORMS_ONLY =
+    'only=black_box_warning%2Cwithdrawn_flag%2Cfirst_approval%2Cmax_phase%2Cmolecule_chembl_id%2Cpref_name';
+
+  const requests = () =>
+    fetchMock.mock.calls.map(([url]) =>
+      String(url).replace('https://www.ebi.ac.uk/chembl/api/data/', ''),
+    );
+  const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+    result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
+  const FORM_KEYS = [
+    'family_forms',
+    'family_forms_status',
+    'family_forms_total_count',
+    'family_forms_failure',
+  ];
+
+  it('lists the seven osimertinib forms on both surfaces, from the usual five requests', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+    const result = await runToolContract(
+      chemblGetDrugInfo,
+      { molecule_chembl_id: 'CHEMBL3353410', include_family_forms: true },
+      { context: { tenantId: 'default' } },
+    );
+    expect(result.isError).toBeFalsy();
+    const structured = chemblGetDrugInfo.output.parse(result.structuredContent);
+    expect(structured.family_forms?.map((f) => f.molecule_chembl_id)).toEqual([
+      'CHEMBL3353410',
+      'CHEMBL3545063',
+      'CHEMBL4472934',
+      'CHEMBL4741340',
+      'CHEMBL4754013',
+      'CHEMBL4784911',
+      'CHEMBL6068008',
+    ]);
+    expect(structured.family_forms?.[1]).toEqual({
+      molecule_chembl_id: 'CHEMBL3545063',
+      pref_name: 'OSIMERTINIB MESYLATE',
+      max_phase: 4,
+      first_approval: 2015,
+      withdrawn: false,
+      black_box_warning: false,
+    });
+    expect(structured.family_forms?.[6]).toEqual({
+      molecule_chembl_id: 'CHEMBL6068008',
+      pref_name: 'ASANDEUTERTINIB',
+      max_phase: 2,
+      first_approval: null,
+      withdrawn: false,
+      black_box_warning: false,
+    });
+    expect(structured).toMatchObject({
+      family_forms_status: 'complete',
+      family_forms_total_count: 7,
+      family_forms_failure: null,
+    });
+    expect(requests()).toHaveLength(5);
+    expect(requests()).toContain(
+      `molecule.json?molecule_hierarchy__parent_chembl_id=CHEMBL3353410&${FORMS_ONLY}&limit=1000`,
+    );
+
+    const lines = textOf(result).split('\n');
+    expect(lines.slice(lines.indexOf('### Family forms'))).toEqual([
+      '### Family forms',
+      'family_forms_status: complete | family_forms_total_count: 7',
+      '- CHEMBL3353410 — OSIMERTINIB | max phase: 4 | first approval: 2015 | withdrawn: false | black box warning: false',
+      '- CHEMBL3545063 — OSIMERTINIB MESYLATE | max phase: 4 | first approval: 2015 | withdrawn: false | black box warning: false',
+      '- CHEMBL4472934 — (unnamed) | max phase: — | first approval: — | withdrawn: false | black box warning: false',
+      '- CHEMBL4741340 — (unnamed) | max phase: — | first approval: — | withdrawn: false | black box warning: false',
+      '- CHEMBL4754013 — (unnamed) | max phase: — | first approval: — | withdrawn: false | black box warning: false',
+      '- CHEMBL4784911 — (unnamed) | max phase: — | first approval: — | withdrawn: false | black box warning: false',
+      '- CHEMBL6068008 — ASANDEUTERTINIB | max phase: 2 | first approval: — | withdrawn: false | black box warning: false',
+    ]);
+  });
+
+  it("answers a salt's ID with the same forms", async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+    const parent = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL3353410',
+      include_family_forms: true,
+    });
+    const salt = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL3545063',
+      include_family_forms: true,
+    });
+    const forms = (r: typeof parent) =>
+      (r.structuredContent as { family_forms: unknown[] }).family_forms;
+    expect(forms(salt)).toHaveLength(7);
+    expect(forms(salt)).toEqual(forms(parent));
+  });
+
+  it.each([
+    ['omitted', {}],
+    ['false', { include_family_forms: false }],
+  ])(
+    'adds no key, line, or request change when include_family_forms is %s',
+    async (_name, extra) => {
+      fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+      const result = await runToolContract(chemblGetDrugInfo, {
+        molecule_chembl_id: 'CHEMBL3353410',
+        ...extra,
+      });
+      for (const key of FORM_KEYS) expect(result.structuredContent).not.toHaveProperty(key);
+      expect(textOf(result)).not.toContain('Family forms');
+      expect(textOf(result)).not.toContain('family_forms');
+      expect(requests()).toContain(
+        `molecule.json?molecule_hierarchy__parent_chembl_id=CHEMBL3353410&${FAMILY_ONLY}&limit=1000`,
+      );
+    },
+  );
+
+  it('lists a molecule with no hierarchy record as its own form, with no notice', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(RAPACURONIUM));
+    const result = await runToolContract(chemblGetDrugInfo, {
+      molecule_chembl_id: 'CHEMBL1201352',
+      include_family_forms: true,
+    });
+    expect(result.structuredContent).toMatchObject({
+      family_forms: [
+        {
+          molecule_chembl_id: 'CHEMBL1201352',
+          pref_name: 'RAPACURONIUM',
+          max_phase: 4,
+          first_approval: 1999,
+          withdrawn: null,
+          black_box_warning: null,
+        },
+      ],
+      family_forms_status: 'complete',
+      family_forms_total_count: 1,
+      family_forms_failure: null,
+    });
+    expect(textOf(result)).toContain(
+      '- CHEMBL1201352 — RAPACURONIUM | max phase: 4 | first approval: 1999 | withdrawn: — | black box warning: —',
+    );
+  });
+
+  it('reports a failed read as the queried form alone, with no total and the existing notice clause, on both surfaces', async () => {
+    const upstream = drugFamilyUpstream(OSIMERTINIB);
+    fetchMock.mockImplementation((input: string) =>
+      new URL(input).pathname.endsWith('/molecule.json')
+        ? Promise.resolve(jsonResponse({ error_message: 'boom' }, 400))
+        : upstream(input),
+    );
+    const result = await runToolContract(
+      chemblGetDrugInfo,
+      { molecule_chembl_id: 'CHEMBL3545063', include_family_forms: true },
+      { context: { tenantId: 'default' } },
+    );
+    const structured = chemblGetDrugInfo.output.parse(result.structuredContent);
+    expect(structured.family_forms).toEqual([
+      {
+        molecule_chembl_id: 'CHEMBL3545063',
+        pref_name: 'OSIMERTINIB MESYLATE',
+        max_phase: 4,
+        first_approval: 2015,
+        withdrawn: false,
+        black_box_warning: false,
+      },
+    ]);
+    expect(structured).toMatchObject({
+      family_forms_status: 'failed',
+      family_forms_total_count: null,
+      family_forms_failure: 'upstream_error',
+    });
+    expect((result.structuredContent as { notice?: string }).notice).toBe(
+      "The forms of CHEMBL3545063's family were not read (ChEMBL returned an error or could not be reached), so withdrawn and black_box_warning reflect only CHEMBL3545063's own record — a null flag is unknown, not false. family_forms lists only CHEMBL3545063, not the whole family. Re-call chembl_get_drug_info to retry.",
+    );
+    const lines = textOf(result).split('\n');
+    expect(lines).toContain(
+      'family_forms_status: failed | family_forms_total_count: — | family_forms_failure: upstream_error',
+    );
+    expect(lines).toContain(
+      '- CHEMBL3545063 — OSIMERTINIB MESYLATE | max phase: 4 | first approval: 2015 | withdrawn: false | black box warning: false',
+    );
+  });
+
+  it('reports a read the page cap cut short as truncated, the upstream total and the page-cap clause, on both surfaces', async () => {
+    initChemblService({ ...getServerConfig(), maxPageSize: 1 });
+    onTestFinished(() => initChemblService(getServerConfig()));
+    fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+    const result = await runToolContract(
+      chemblGetDrugInfo,
+      { molecule_chembl_id: 'CHEMBL6068008', include_family_forms: true },
+      { context: { tenantId: 'default' } },
+    );
+    expect(result.structuredContent).toMatchObject({
+      family_forms: [
+        { molecule_chembl_id: 'CHEMBL3353410' },
+        { molecule_chembl_id: 'CHEMBL6068008' },
+      ],
+      family_forms_status: 'truncated',
+      family_forms_total_count: 7,
+      family_forms_failure: null,
+    });
+    expect((result.structuredContent as { notice?: string }).notice).toContain(
+      "The page cap read only some of the forms of CHEMBL6068008's family, so a null withdrawn or black_box_warning is unknown, not false. family_forms lists the forms read, not the 7 ChEMBL records for the family.",
+    );
+    expect(textOf(result)).toContain(
+      'family_forms_status: truncated | family_forms_total_count: 7 — showing 2 of 7; the remaining 5 were not returned',
+    );
   });
 });
 

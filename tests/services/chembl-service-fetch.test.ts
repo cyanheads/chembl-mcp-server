@@ -31,8 +31,10 @@ import {
   ChemblService,
   DOCUMENT_FIELDS,
   ID_LOOKUP_CAP,
+  MOLECULE_FIELDS,
   normalizeAssay,
   normalizeDocument,
+  normalizeMolecule,
   sanitizeUpstreamError,
 } from '@/services/chembl/chembl-service.js';
 import {
@@ -49,11 +51,13 @@ import {
   GEFITINIB,
   IMATINIB,
   INOTERSEN,
+  OSIMERTINIB,
   PRODRUG,
   RAPACURONIUM,
   ROFECOXIB,
   ROSIGLITAZONE,
   TETRABENAZINE,
+  UNSORTED_FAMILY,
 } from '../_fake-drug-family-upstream.js';
 
 const config = {
@@ -400,9 +404,9 @@ describe('ChemblService — upstream error sanitization (no leak)', () => {
       (svc) => svc.searchMolecules({ query: 'aspirin', limit: 25 }, ctx()),
     ],
     [
-      'a filtered identifier-shaped name search',
+      'a filtered lowercase ChEMBL ID name search',
       'ChemblService.searchMolecules',
-      (svc) => svc.searchMolecules({ query: 'CHEMBL25', maxPhaseMin: 4, limit: 25 }, ctx()),
+      (svc) => svc.searchMolecules({ query: 'chembl25', maxPhaseMin: 4, limit: 25 }, ctx()),
     ],
     [
       'a similarity search',
@@ -1098,6 +1102,101 @@ describe('ChemblService — one upstream time budget per call (#33)', () => {
       });
       expect(elapsedMs).toBeLessThan(33_000);
       expect(aborted()).toEqual([true, expect.any(Boolean)]);
+    });
+
+    describe('a rate limit hidden behind a request that never answers (#74)', () => {
+      const rateLimitedFor = (retryAfterSeconds: number) => () =>
+        new Response('', { status: 429, headers: { 'Retry-After': String(retryAfterSeconds) } });
+      const refusedAt = (delayMs: number, retryAfterSeconds: number) =>
+        answersAfter(delayMs, rateLimitedFor(retryAfterSeconds));
+
+      const expectRateLimited = (error: unknown) => {
+        expectLeakFree(error);
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.RateLimited,
+          data: { reason: 'rate_limited' },
+        });
+      };
+
+      it('fails as rate_limited at the budget when the first never answers and the second is refused', async () => {
+        const starts = serveInTurn(neverAnswers, refusedAt(0, 60));
+        const { error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+        expectRateLimited(error);
+        expect(starts).toEqual([0, 30_000]);
+        expect(elapsedMs).toBeGreaterThanOrEqual(CALL_DEADLINE_MS);
+        expect(elapsedMs).toBeLessThanOrEqual(CALL_DEADLINE_MS + 250);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it('fails as rate_limited when the second is refused for 2 s and its retry never answers', async () => {
+        const starts = serveInTurn(neverAnswers, refusedAt(0, 2), neverAnswers);
+        const { error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+        expectRateLimited(error);
+        // The refusal is honored: the retry goes out 2 s after it.
+        expect(starts).toHaveLength(3);
+        expect(starts[2]).toBeGreaterThanOrEqual(32_000);
+        expect(starts[2]).toBeLessThan(32_500);
+        expect(elapsedMs).toBeLessThanOrEqual(CALL_DEADLINE_MS + 250);
+      });
+
+      it('fails as rate_limited when an earlier attempt was refused and the later requests never answer', async () => {
+        const starts = serveInTurn(refusedAt(0, 2), neverAnswers);
+        const { error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+        expectRateLimited(error);
+        expect(starts[0]).toBe(0);
+        expect(starts[1]).toBeGreaterThanOrEqual(2_000);
+        expect(elapsedMs).toBeLessThanOrEqual(CALL_DEADLINE_MS + 250);
+      });
+
+      it('still returns the first answer when it lands after the second was refused', async () => {
+        const starts = serveInTurn(answersAfter(31_000, answered), refusedAt(0, 60));
+        const { value, error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+        expect(error).toBeUndefined();
+        expect(value?.items).toHaveLength(1);
+        expect(starts).toEqual([0, 30_000]);
+        expect(elapsedMs).toBeLessThanOrEqual(31_250);
+      });
+
+      it('settles as a 404 from the second request after it was refused once', async () => {
+        const starts = serveInTurn(
+          neverAnswers,
+          refusedAt(0, 2),
+          answersAfter(100, () => jsonResponse({}, 404)),
+        );
+        const { error, elapsedMs } = await settleUnderFakeTimers(
+          service().getTarget('CHEMBL203', ctx()),
+        );
+        expectLeakFree(error);
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'not_found' },
+        });
+        expect(starts).toHaveLength(3);
+        expect(elapsedMs).toBeLessThan(33_000);
+      });
+
+      it('fails as rate_limited as soon as both requests have been refused', async () => {
+        serveInTurn(refusedAt(31_000, 60), refusedAt(100, 60));
+        const { error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+        expectRateLimited(error);
+        expect(elapsedMs).toBeLessThanOrEqual(31_250);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+
+      it('reports a read cut by the budget after a later 503 as the timeout, since the 503 is the latest answer', async () => {
+        serveInTurn(
+          refusedAt(0, 2),
+          answersAfter(0, () => jsonResponse({}, 503)),
+          neverAnswers,
+        );
+        const { error, elapsedMs } = await settleUnderFakeTimers(getAssay());
+        expectLeakFree(error);
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.Timeout,
+          data: { reason: 'upstream_timeout' },
+        });
+        expect(elapsedMs).toBeLessThanOrEqual(CALL_DEADLINE_MS + 250);
+      });
     });
 
     it('cancels both requests on a caller abort and surfaces the abort', async () => {
@@ -2025,6 +2124,159 @@ describe('ChemblService.getDocuments — the shared __in lookup (#54)', () => {
       });
       expect(fetchMock).not.toHaveBeenCalled();
     });
+  });
+});
+
+/** A `/molecule.json` list page holding `molecules`, in the order given. */
+const moleculeList = (...molecules: Record<string, unknown>[]) =>
+  jsonResponse({ molecules, page_meta: { total_count: molecules.length, next: null } });
+
+describe('ChemblService.getMolecules — one __in request per call (#84)', () => {
+  /** `n` distinct molecule IDs, CHEMBL1000 upward. */
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `CHEMBL${1000 + i}`);
+
+  it('asks /molecule.json for the IDs through one __in filter, limit set to their count, selecting only the fields it reads', async () => {
+    fetchMock.mockResolvedValueOnce(moleculeList());
+    await new ChemblService(config).getMolecules(['CHEMBL2', 'CHEMBL1'], ctx());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const url = new URL(calledUrl());
+    expect(url.pathname).toBe('/chembl/api/data/molecule.json');
+    expect([...url.searchParams.keys()].sort()).toEqual([
+      'limit',
+      'molecule_chembl_id__in',
+      'only',
+    ]);
+    expect(url.searchParams.get('molecule_chembl_id__in')).toBe('CHEMBL2,CHEMBL1');
+    expect(url.searchParams.get('limit')).toBe('2');
+    expect(url.searchParams.get('only')).toBe(MOLECULE_FIELDS.join(','));
+  });
+
+  it('returns records in request order and the IDs ChEMBL answered nothing for, in request order', async () => {
+    // ChEMBL answers in its own order and drops an ID it holds no molecule for.
+    fetchMock.mockResolvedValueOnce(
+      moleculeList({ molecule_chembl_id: 'CHEMBL1' }, { molecule_chembl_id: 'CHEMBL4' }),
+    );
+    const lookup = await new ChemblService(config).getMolecules(
+      ['CHEMBL4', 'CHEMBL99999999901', 'CHEMBL1', 'CHEMBL3'],
+      ctx(),
+    );
+    expect(lookup.items.map((m) => m.molecule_chembl_id)).toEqual(['CHEMBL4', 'CHEMBL1']);
+    expect(lookup.notFoundIds).toEqual(['CHEMBL99999999901', 'CHEMBL3']);
+    expect(lookup.deferredIds).toEqual([]);
+  });
+
+  it('normalizes a record as every other molecule surface does, the parent from its hierarchy', async () => {
+    fetchMock.mockResolvedValueOnce(
+      moleculeList({
+        molecule_chembl_id: 'CHEMBL1079742',
+        pref_name: 'ERLOTINIB HYDROCHLORIDE',
+        max_phase: '4.0',
+        molecule_type: 'Small molecule',
+        molecule_hierarchy: { parent_chembl_id: 'CHEMBL553', molecule_chembl_id: 'CHEMBL1079742' },
+        molecule_structures: {
+          canonical_smiles: 'C#C',
+          standard_inchi_key: 'AAAAAAAAAAAAAA-BBBBBBBBBB-N',
+        },
+        molecule_properties: {
+          full_molformula: 'C22H23N3O4.ClH',
+          mw_freebase: '393.44',
+          alogp: '3.2',
+          num_ro5_violations: 0,
+          qed_weighted: '0.42',
+        },
+      }),
+    );
+    const { items } = await new ChemblService(config).getMolecules(['CHEMBL1079742'], ctx());
+    expect(items).toEqual([
+      {
+        molecule_chembl_id: 'CHEMBL1079742',
+        parent_chembl_id: 'CHEMBL553',
+        pref_name: 'ERLOTINIB HYDROCHLORIDE',
+        canonical_smiles: 'C#C',
+        standard_inchi_key: 'AAAAAAAAAAAAAA-BBBBBBBBBB-N',
+        full_molformula: 'C22H23N3O4.ClH',
+        mw_freebase: 393.44,
+        alogp: 3.2,
+        num_ro5_violations: 0,
+        qed_weighted: 0.42,
+        max_phase: 4,
+        molecule_type: 'Small molecule',
+      },
+    ]);
+  });
+
+  it('sends each ID once, keeping its first position', async () => {
+    fetchMock.mockResolvedValueOnce(
+      moleculeList({ molecule_chembl_id: 'CHEMBL1' }, { molecule_chembl_id: 'CHEMBL2' }),
+    );
+    const lookup = await new ChemblService(config).getMolecules(
+      ['CHEMBL2', 'CHEMBL1', 'CHEMBL2'],
+      ctx(),
+    );
+    const url = new URL(calledUrl());
+    expect(url.searchParams.get('molecule_chembl_id__in')).toBe('CHEMBL2,CHEMBL1');
+    expect(url.searchParams.get('limit')).toBe('2');
+    expect(lookup.items.map((m) => m.molecule_chembl_id)).toEqual(['CHEMBL2', 'CHEMBL1']);
+  });
+
+  it(`looks up the first ${ID_LOOKUP_CAP} distinct IDs and defers the rest in request order`, async () => {
+    fetchMock.mockResolvedValueOnce(
+      moleculeList(...ids(100).map((id) => ({ molecule_chembl_id: id }))),
+    );
+    const lookup = await new ChemblService(config).getMolecules(ids(103), ctx());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const url = new URL(calledUrl());
+    expect(url.searchParams.get('molecule_chembl_id__in')?.split(',')).toEqual(ids(100));
+    expect(url.searchParams.get('limit')).toBe('100');
+    expect(lookup.items).toHaveLength(100);
+    expect(lookup.deferredIds).toEqual(['CHEMBL1100', 'CHEMBL1101', 'CHEMBL1102']);
+  });
+
+  it('keeps the request line of 100 real-length IDs under the 4,094 bytes EBI accepts', async () => {
+    fetchMock.mockResolvedValueOnce(moleculeList());
+    const longest = Array.from({ length: 100 }, (_, i) => `CHEMBL${10_000_000 + i}`);
+    await new ChemblService(config).getMolecules(longest, ctx());
+    const { pathname, search } = new URL(calledUrl());
+    // `GET <path+query> HTTP/1.1` is the request line EBI measures.
+    expect(`GET ${pathname}${search} HTTP/1.1`.length).toBeLessThan(4_094);
+  });
+
+  it('fails the lookup whole on an upstream 404 as upstream_unavailable naming getMolecules', async () => {
+    fetchMock.mockResolvedValue(new Response('{}', { status: 404, statusText: 'Not Found' }));
+    const thrown = await captureThrow(() =>
+      new ChemblService(config).getMolecules(['CHEMBL25'], ctx()),
+    );
+    expect(thrown).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        reason: 'upstream_unavailable',
+        recovery: { hint: expect.stringContaining('(ChemblService.getMolecules)') },
+      },
+    });
+  });
+
+  it('lists exactly the raw fields normalizeMolecule reads from a list record, less the similarity only a similarity search sends', () => {
+    const read = new Set<string>();
+    /** A raw record that records every key read from it, answering each with `value`. */
+    const recording = (value: unknown) =>
+      new Proxy({} as Parameters<typeof normalizeMolecule>[0], {
+        get(_target, key) {
+          if (typeof key === 'string') read.add(key);
+          return value;
+        },
+      });
+    normalizeMolecule(recording(undefined));
+    normalizeMolecule(recording('9'));
+    expect([...read].sort()).toEqual([...MOLECULE_FIELDS, 'similarity'].sort());
+    expect([...MOLECULE_FIELDS].sort()).toEqual([
+      'max_phase',
+      'molecule_chembl_id',
+      'molecule_hierarchy',
+      'molecule_properties',
+      'molecule_structures',
+      'molecule_type',
+      'pref_name',
+    ]);
   });
 });
 
@@ -3017,6 +3269,175 @@ describe("ChemblService.getDrugInfo — the family's withdrawal, boxed warning, 
     expect(await new ChemblService(config).getDrugInfo('CHEMBL1201352', ctx())).toMatchObject({
       withdrawn: null,
       black_box_warning: null,
+    });
+  });
+});
+
+describe('ChemblService.getDrugInfo — the family forms (#85)', () => {
+  const OSIMERTINIB_FORMS = [
+    ['CHEMBL3353410', 'OSIMERTINIB', 4, 2015],
+    ['CHEMBL3545063', 'OSIMERTINIB MESYLATE', 4, 2015],
+    ['CHEMBL4472934', null, null, null],
+    ['CHEMBL4741340', null, null, null],
+    ['CHEMBL4754013', null, null, null],
+    ['CHEMBL4784911', null, null, null],
+    ['CHEMBL6068008', 'ASANDEUTERTINIB', 2, null],
+  ].map(([molecule_chembl_id, pref_name, max_phase, first_approval]) => ({
+    molecule_chembl_id,
+    pref_name,
+    max_phase,
+    first_approval,
+    withdrawn: false,
+    black_box_warning: false,
+  }));
+
+  it("names the forms' identity fields in the one family request's only= and keeps its filter and limit", async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+    await new ChemblService(config).getDrugInfo('CHEMBL3353410', ctx(), {
+      includeFamilyForms: true,
+    });
+    expect(paramsOf('molecule.json')).toHaveLength(1);
+    expect([...(paramsOf('molecule.json')[0]?.entries() ?? [])]).toEqual([
+      ['molecule_hierarchy__parent_chembl_id', 'CHEMBL3353410'],
+      [
+        'only',
+        'black_box_warning,withdrawn_flag,first_approval,max_phase,molecule_chembl_id,pref_name',
+      ],
+      ['limit', '1000'],
+    ]);
+  });
+
+  it('sends the default family request unchanged when the forms are not asked for', async () => {
+    for (const options of [undefined, { includeFamilyForms: false }]) {
+      fetchMock.mockReset();
+      fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+      const info = await new ChemblService(config).getDrugInfo('CHEMBL3353410', ctx(), options);
+      expect([...(paramsOf('molecule.json')[0]?.entries() ?? [])]).toEqual([
+        ['molecule_hierarchy__parent_chembl_id', 'CHEMBL3353410'],
+        ['only', 'black_box_warning,withdrawn_flag'],
+        ['limit', '1000'],
+      ]);
+      expect(Object.keys(info).filter((key) => key.startsWith('family_forms'))).toEqual([]);
+    }
+  });
+
+  it('lists all seven osimertinib forms, parent first, from the one family request', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL3353410', ctx(), {
+      includeFamilyForms: true,
+    });
+    expect(info.family_forms).toEqual(OSIMERTINIB_FORMS);
+    expect(info).toMatchObject({
+      family_forms_status: 'complete',
+      family_forms_total_count: 7,
+      family_forms_failure: null,
+    });
+    // The queried form is the parent; nothing was requested past the usual five.
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it("answers a salt's ID with the same list, the salt once", async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL3545063', ctx(), {
+      includeFamilyForms: true,
+    });
+    expect(info.molecule_chembl_id).toBe('CHEMBL3545063');
+    expect(info.family_forms).toEqual(OSIMERTINIB_FORMS);
+    expect(info.family_forms_total_count).toBe(7);
+  });
+
+  it('puts the parent first, then ascending numeric ChEMBL ID', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(UNSORTED_FAMILY));
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL999', ctx(), {
+      includeFamilyForms: true,
+    });
+    // CHEMBL10000 sorts before CHEMBL999 as a string; CHEMBL42 sorts below the parent.
+    expect(info.family_forms?.map((form) => form.molecule_chembl_id)).toEqual([
+      'CHEMBL500',
+      'CHEMBL42',
+      'CHEMBL999',
+      'CHEMBL10000',
+    ]);
+  });
+
+  it("takes the queried form's own record where the read returned it too", async () => {
+    const upstream = drugFamilyUpstream(OSIMERTINIB);
+    // The listing is stale for the mesylate; the anchor record is the one the call read.
+    fetchMock.mockImplementation(async (input: string) => {
+      const url = new URL(input);
+      if (!url.pathname.endsWith('/molecule.json')) return await upstream(input);
+      const body = (await (await upstream(input)).json()) as {
+        molecules: Array<{ molecule_chembl_id: string; pref_name: string | null }>;
+      };
+      for (const row of body.molecules) {
+        if (row.molecule_chembl_id === 'CHEMBL3545063') row.pref_name = 'STALE';
+      }
+      return jsonResponse(body);
+    });
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL3545063', ctx(), {
+      includeFamilyForms: true,
+    });
+    expect(info.family_forms?.filter((f) => f.molecule_chembl_id === 'CHEMBL3545063')).toEqual([
+      OSIMERTINIB_FORMS[1],
+    ]);
+  });
+
+  it('lists a molecule with no recorded hierarchy as its own one form, complete', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(RAPACURONIUM));
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL1201352', ctx(), {
+      includeFamilyForms: true,
+    });
+    expect(info.family_forms).toEqual([
+      {
+        molecule_chembl_id: 'CHEMBL1201352',
+        pref_name: 'RAPACURONIUM',
+        max_phase: 4,
+        first_approval: 1999,
+        withdrawn: null,
+        black_box_warning: null,
+      },
+    ]);
+    expect(info).toMatchObject({
+      family_forms_status: 'complete',
+      family_forms_total_count: 1,
+      family_forms_failure: null,
+    });
+  });
+
+  it('lists the queried form alone, failed with no total, when the read fails', async () => {
+    const upstream = drugFamilyUpstream(OSIMERTINIB);
+    fetchMock.mockImplementation((input: string) =>
+      new URL(input).pathname.endsWith('/molecule.json')
+        ? Promise.resolve(jsonResponse({ error_message: 'boom' }, REJECTED_STATUS))
+        : upstream(input),
+    );
+    const info = await new ChemblService(config).getDrugInfo('CHEMBL3545063', ctx(), {
+      includeFamilyForms: true,
+    });
+    expect(info.family_forms).toEqual([OSIMERTINIB_FORMS[1]]);
+    expect(info).toMatchObject({
+      family_forms_status: 'failed',
+      family_forms_total_count: null,
+      family_forms_failure: 'upstream_error',
+      family_read: { status: 'failed', failure: 'upstream_error' },
+    });
+  });
+
+  it('reports the upstream total, with the forms read and the queried form, when the page cap cuts the read', async () => {
+    fetchMock.mockImplementation(drugFamilyUpstream(OSIMERTINIB));
+    const info = await new ChemblService({ ...config, maxPageSize: 1 }).getDrugInfo(
+      'CHEMBL6068008',
+      ctx(),
+      { includeFamilyForms: true },
+    );
+    expect(info.family_forms?.map((form) => form.molecule_chembl_id)).toEqual([
+      'CHEMBL3353410',
+      'CHEMBL6068008',
+    ]);
+    expect(info).toMatchObject({
+      family_forms_status: 'truncated',
+      family_forms_total_count: 7,
+      family_forms_failure: null,
     });
   });
 });

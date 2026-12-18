@@ -28,6 +28,7 @@
  * @module tests/tools/chembl-get-bioactivities.tool
  */
 
+import { setImmediate as nextMacrotask } from 'node:timers/promises';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { decodeCursor, encodeCursor } from '@cyanheads/mcp-ts-core/utils';
@@ -747,7 +748,7 @@ describe('chembl_get_bioactivities — include_alternate_forms (#37)', () => {
       .filter((url) => url.includes('/activity.json'))
       .map((url) => new URL(url).searchParams);
 
-  it('sends exactly the molecule-scoped requests of before when the flag is off', async () => {
+  it('sends exactly the molecule-scoped requests of before when the flag is off, the count selecting activity_id alone', async () => {
     setCanvas(undefined);
     fetchMock.mockImplementation(familyActivityUpstream);
     for (const input of [
@@ -761,7 +762,7 @@ describe('chembl_get_bioactivities — include_alternate_forms (#37)', () => {
       );
       expect(result.totalCount).toBe(133);
       expect(sentUrls()).toEqual([
-        'https://www.ebi.ac.uk/chembl/api/data/activity.json?molecule_chembl_id=CHEMBL941&limit=1&offset=0',
+        'https://www.ebi.ac.uk/chembl/api/data/activity.json?molecule_chembl_id=CHEMBL941&limit=1&offset=0&only=activity_id',
         'https://www.ebi.ac.uk/chembl/api/data/activity.json?molecule_chembl_id=CHEMBL941&limit=25&offset=0&only=activity_comment%2Cactivity_id%2Cassay_chembl_id%2Cassay_description%2Cassay_type%2Cassay_variant_accession%2Cassay_variant_mutation%2Cbao_label%2Cdata_validity_comment%2Cdocument_chembl_id%2Cdocument_year%2Cmolecule_chembl_id%2Cmolecule_pref_name%2Cparent_molecule_chembl_id%2Cpchembl_value%2Cpotential_duplicate%2Crelation%2Cstandard_relation%2Cstandard_type%2Cstandard_units%2Cstandard_value%2Ctarget_chembl_id%2Ctarget_organism%2Ctarget_pref_name%2Ctype%2Cunits%2Cvalue&order_by=-pchembl_value&order_by=activity_id&pchembl_value__isnull=false',
       ]);
     }
@@ -2095,6 +2096,425 @@ describe('chembl_get_bioactivities — a supplied canvas_id re-stages the view (
   });
 });
 
+describe('chembl_get_bioactivities — table_name stages a cohort under its own name (#83)', () => {
+  const run = (input: Record<string, unknown>, c = ctx()) =>
+    Promise.resolve(chemblGetBioactivities.handler(chemblGetBioactivities.input.parse(input), c));
+
+  /** Both client surfaces, through the production contract boundary. */
+  async function contract(input: Record<string, unknown>) {
+    const result = await runToolContract(chemblGetBioactivities, input, {
+      context: { tenantId: 'default' },
+    });
+    const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    return {
+      result,
+      text,
+      structured: result.structuredContent as Record<string, unknown> & { notice?: string },
+    };
+  }
+
+  /** A cohort of `n` fat rows whose activity_ids start at 1000 + `from`, enough to spill. */
+  const cohort = (from: number, n = 120) =>
+    Array.from({ length: n }, (_, i) => rawActivity(from + i));
+  const idsOf = (from: number, n = 120) => Array.from({ length: n }, (_, i) => 1000 + from + i);
+
+  /** Serve one cohort for the next call: spills at 120 rows, fits inline at 3. */
+  const serve = (from: number, n = 120) =>
+    mockUpstream({ honest: n === 120 ? 26600 : n, activities: cohort(from, n) });
+
+  it('stages under the default name when table_name is omitted, blank, or whitespace', async () => {
+    for (const extra of [{}, { table_name: '' }, { table_name: ' \t ' }]) {
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      serve(0);
+      const { structured, text } = await contract({ target_chembl_id: 'CHEMBL203', ...extra });
+      expect(structured).toMatchObject({ spilled: true, table_name: 'bioactivities' });
+      expect(Object.keys(tablesOn(fake, structured.canvas_id as string))).toEqual([
+        'bioactivities',
+      ]);
+      expect(structured.notice).toContain('as table "bioactivities"');
+      expect(structured.notice).toContain('FROM bioactivities WHERE');
+      expect(text).toContain('`bioactivities`');
+    }
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    mockUpstream({
+      honest: 150,
+      activities: Array.from({ length: 120 }, (_, i) => rawNullActivity(i)),
+    });
+    const { structured } = await contract({
+      target_chembl_id: 'CHEMBL203',
+      potency_view: 'null_potency',
+      table_name: ' ',
+    });
+    expect(structured.table_name).toBe('bioactivities_null_potency');
+    expect(structured.notice).toContain('FROM bioactivities_null_potency GROUP BY');
+  });
+
+  it('stages a spill on a minted canvas as the named table and names it on both surfaces', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    serve(0);
+    const { structured, text } = await contract({
+      target_chembl_id: 'CHEMBL2835',
+      table_name: 'jak1_ic50',
+    });
+    expect(structured).toMatchObject({ spilled: true, table_name: 'jak1_ic50' });
+    const tables = tablesOn(fake, structured.canvas_id as string);
+    expect(Object.keys(tables)).toEqual(['jak1_ic50']);
+    expect(stagedIds(fake, structured.canvas_id as string, 'jak1_ic50')).toEqual(idsOf(0));
+    expect(structured.notice).toContain('as table "jak1_ic50"');
+    expect(structured.notice).toContain('FROM jak1_ic50 WHERE');
+    expect(structured.notice).not.toContain('FROM bioactivities');
+    expect(text).toContain('as table `jak1_ic50`');
+  });
+
+  it('writes the null-potency SQL example against the named table', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    mockUpstream({
+      honest: 150,
+      activities: Array.from({ length: 120 }, (_, i) => rawNullActivity(i)),
+    });
+    const { structured } = await contract({
+      target_chembl_id: 'CHEMBL203',
+      potency_view: 'null_potency',
+      table_name: 'jak1_nulls',
+    });
+    expect(structured.table_name).toBe('jak1_nulls');
+    expect(structured.notice).toContain('FROM jak1_nulls GROUP BY');
+    expect(Object.keys(tablesOn(fake, structured.canvas_id as string))).toEqual(['jak1_nulls']);
+  });
+
+  it('trims and lowercases the name, as DuckDB reads Jak1 and jak1 as one table', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    serve(0);
+    const result = await run({ target_chembl_id: 'CHEMBL203', table_name: '  Jak1_IC50 ' });
+    expect(result.table_name).toBe('jak1_ic50');
+    expect(Object.keys(tablesOn(fake, result.canvas_id ?? ''))).toEqual(['jak1_ic50']);
+  });
+
+  it('holds two named cohorts on one canvas, each with its own rows, and replaces only a reused name', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    serve(0);
+    const first = await run({ target_chembl_id: 'CHEMBL2835', table_name: 'jak1_ic50' });
+    const canvasId = first.canvas_id ?? '';
+
+    serve(500);
+    const second = await run({
+      target_chembl_id: 'CHEMBL2971',
+      table_name: 'jak2_ic50',
+      canvas_id: canvasId,
+    });
+    expect(second).toMatchObject({ spilled: true, canvas_id: canvasId, table_name: 'jak2_ic50' });
+    expect(Object.keys(tablesOn(fake, canvasId)).sort()).toEqual(['jak1_ic50', 'jak2_ic50']);
+    expect(stagedIds(fake, canvasId, 'jak1_ic50')).toEqual(idsOf(0));
+    expect(stagedIds(fake, canvasId, 'jak2_ic50')).toEqual(idsOf(500));
+
+    // A default-named call beside them leaves both cohorts alone.
+    serve(900);
+    await run({ target_chembl_id: 'CHEMBL203', canvas_id: canvasId });
+    expect(Object.keys(tablesOn(fake, canvasId)).sort()).toEqual([
+      'bioactivities',
+      'jak1_ic50',
+      'jak2_ic50',
+    ]);
+
+    // Reusing a name replaces that table alone.
+    serve(300);
+    await run({ target_chembl_id: 'CHEMBL2835', table_name: 'jak1_ic50', canvas_id: canvasId });
+    expect(stagedIds(fake, canvasId, 'jak1_ic50')).toEqual(idsOf(300));
+    expect(stagedIds(fake, canvasId, 'jak2_ic50')).toEqual(idsOf(500));
+    expect(stagedIds(fake, canvasId, 'bioactivities')).toEqual(idsOf(900));
+    expect(Object.keys(tablesOn(fake, canvasId)).sort()).toEqual([
+      'bioactivities',
+      'jak1_ic50',
+      'jak2_ic50',
+    ]);
+  });
+
+  it("lets one cohort take the other view's default name, replacing that table by the same swap", async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    const { canvasId, unranked } = await canvasWithBothViews(fake);
+    serve(0);
+    const result = await run({
+      target_chembl_id: 'CHEMBL203',
+      table_name: 'bioactivities_null_potency',
+      canvas_id: canvasId,
+    });
+    expect(result.table_name).toBe('bioactivities_null_potency');
+    expect(stagedIds(fake, canvasId, 'bioactivities_null_potency')).toEqual(idsOf(0));
+    expect(unranked).toHaveLength(1);
+    expect(tablesOn(fake, canvasId).bioactivities).toEqual([
+      { activity_id: 1, molecule_chembl_id: 'CHEMBL1' },
+    ]);
+  });
+
+  it('re-stages an inline fit on a supplied canvas under the name, and names it in the notice', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    const { canvasId } = await canvasWithBothViews(fake);
+    serve(200, 3);
+    const { structured, text } = await contract({
+      target_chembl_id: 'CHEMBL203',
+      table_name: 'tyk2',
+      canvas_id: canvasId,
+    });
+    expect(structured).toMatchObject({
+      spilled: false,
+      table_name: 'tyk2',
+      staged_row_count: 3,
+    });
+    expect(stagedIds(fake, canvasId, 'tyk2')).toEqual(idsOf(200, 3));
+    expect(structured.notice).toContain('staged as table "tyk2" on canvas');
+    expect(structured.notice).toContain('FROM tyk2 WHERE');
+    expect(text).toContain('as table `tyk2`');
+    // The view's own default tables are untouched.
+    expect(tablesOn(fake, canvasId).bioactivities).toHaveLength(1);
+  });
+
+  it('stages an empty named table for a zero match on a supplied canvas', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    const { canvasId } = await canvasWithBothViews(fake);
+    mockUpstream({ honest: 0, activities: [] });
+    const { structured } = await contract({
+      target_chembl_id: 'CHEMBL203',
+      table_name: 'none_yet',
+      canvas_id: canvasId,
+    });
+    expect(structured).toMatchObject({ table_name: 'none_yet', staged_row_count: 0 });
+    expect(tablesOn(fake, canvasId).none_yet).toEqual([]);
+    expect(structured.notice).toContain('Table "none_yet" on canvas');
+  });
+
+  it('says a spill onto a supplied canvas replaced what an earlier query staged under the name', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    serve(0);
+    const first = await contract({ target_chembl_id: 'CHEMBL203', table_name: 'jak1_ic50' });
+    // A minted canvas held no earlier table to replace.
+    expect(first.structured.notice).not.toMatch(/replac/i);
+    serve(500);
+    const second = await contract({
+      target_chembl_id: 'CHEMBL203',
+      table_name: 'jak1_ic50',
+      canvas_id: first.structured.canvas_id as string,
+    });
+    expect(second.structured.notice).toContain('staged as table "jak1_ic50" on canvas');
+    expect(second.structured.notice).toContain(
+      'replacing whatever an earlier query staged under that name',
+    );
+    expect(second.text).toContain('replacing whatever an earlier query staged under that name');
+  });
+
+  it('stages a 63-character name on a supplied canvas through a staging table of its own', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    const { canvasId } = await canvasWithBothViews(fake);
+    const name = `a${'b'.repeat(62)}`;
+    serve(0);
+    const result = await run({
+      target_chembl_id: 'CHEMBL203',
+      table_name: name,
+      canvas_id: canvasId,
+    });
+    expect(name).toHaveLength(63);
+    expect(result).toMatchObject({ spilled: true, table_name: name, staged_row_count: 120 });
+    expect(stagedIds(fake, canvasId, name)).toEqual(idsOf(0));
+    expect(Object.keys(tablesOn(fake, canvasId)).sort()).toEqual([
+      name,
+      'bioactivities',
+      'bioactivities_null_potency',
+    ]);
+  });
+
+  it('stages a supplied-canvas spill under _staging_<12 hex>, whatever the table name', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    const { canvasId } = await canvasWithBothViews(fake);
+    const registered: string[] = [];
+    const acquire = fake.acquire.bind(fake);
+    vi.spyOn(fake, 'acquire').mockImplementation(async (...args) => {
+      const instance = await acquire(...args);
+      const registerTable = instance.registerTable.bind(instance);
+      instance.registerTable = ((name: string, ...rest: unknown[]) => {
+        registered.push(name);
+        return (registerTable as (...a: unknown[]) => unknown)(name, ...rest);
+      }) as typeof instance.registerTable;
+      return instance;
+    });
+    serve(0);
+    await run({ target_chembl_id: 'CHEMBL203', table_name: 'jak1_ic50', canvas_id: canvasId });
+    expect(registered).toHaveLength(1);
+    expect(registered[0]).toMatch(/^_staging_[0-9a-f]{12}$/);
+  });
+
+  it('leaves the earlier table under the name when its spill fails, and drops the staging table', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    const { canvasId } = await canvasWithBothViews(fake);
+    serve(0);
+    await run({ target_chembl_id: 'CHEMBL203', table_name: 'jak1_ic50', canvas_id: canvasId });
+    interruptPageAt(100, upstream400);
+    await expect(
+      run({ target_chembl_id: 'CHEMBL203', table_name: 'jak1_ic50', canvas_id: canvasId }),
+    ).rejects.toMatchObject(REJECTED);
+    expect(stagedIds(fake, canvasId, 'jak1_ic50')).toEqual(idsOf(0));
+    expect(Object.keys(tablesOn(fake, canvasId)).sort()).toEqual([
+      'bioactivities',
+      'bioactivities_null_potency',
+      'jak1_ic50',
+    ]);
+  });
+
+  it('leaves the earlier table under the name when the call is cancelled', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    const { canvasId } = await canvasWithBothViews(fake);
+    serve(0);
+    await run({ target_chembl_id: 'CHEMBL203', table_name: 'jak1_ic50', canvas_id: canvasId });
+    // The page at offset 100 never answers, so the spill registers rows 0–99 and waits on it.
+    initChemblService({ ...getServerConfig(), maxPageSize: 50 });
+    fetchMock.mockImplementation(activityCorpus({ honest: 400, rows: SPILL_ROWS, stallAt: [100] }));
+    const controller = new AbortController();
+    const call = run(
+      { target_chembl_id: 'CHEMBL203', table_name: 'jak1_ic50', canvas_id: canvasId },
+      createMockContext({
+        tenantId: 'default',
+        errors: chemblGetBioactivities.errors,
+        signal: controller.signal,
+      }),
+    ).catch((error: unknown) => error);
+    await vi.waitFor(() => {
+      expect(Object.values(pendingOn(fake, canvasId)).some((rows) => rows.length === 100)).toBe(
+        true,
+      );
+    });
+    controller.abort();
+    expect(await call).toMatchObject({ name: 'AbortError' });
+    expect(stagedIds(fake, canvasId, 'jak1_ic50')).toEqual(idsOf(0));
+    expect(Object.keys(tablesOn(fake, canvasId)).sort()).toEqual([
+      'bioactivities',
+      'bioactivities_null_potency',
+      'jak1_ic50',
+    ]);
+  });
+
+  describe('a name the canvas would refuse', () => {
+    it.each([
+      ['1x', 'identifier_shape'],
+      ['a-b', 'identifier_shape'],
+      ['has space', 'identifier_shape'],
+      ['é', 'identifier_shape'],
+      [`a${'b'.repeat(63)}`, 'identifier_shape'],
+      ['select', 'identifier_reserved'],
+      ['SELECT', 'identifier_reserved'],
+      [' From ', 'identifier_reserved'],
+    ])('fails %j as %s before any upstream request', async (name, reason) => {
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      serve(0);
+      await expect(
+        run({ molecule_chembl_id: 'CHEMBL941', include_alternate_forms: true, table_name: name }),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason },
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(fake.countForTenant({ tenantId: 'default' })).toBe(0);
+    });
+
+    it('declares both reasons, and the thrown error carries the declared recovery on both surfaces', async () => {
+      for (const reason of ['identifier_shape', 'identifier_reserved']) {
+        const entry = chemblGetBioactivities.errors?.find((e) => e.reason === reason);
+        expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError });
+        expect(entry?.recovery).toContain('table_name');
+      }
+      setCanvas(new FakeDataCanvas().cast());
+      for (const [name, reason] of [
+        ['a-b', 'identifier_shape'],
+        ['select', 'identifier_reserved'],
+      ] as const) {
+        const { result, text } = await contract({
+          target_chembl_id: 'CHEMBL203',
+          table_name: name,
+        });
+        expect(result.isError).toBe(true);
+        const error = (
+          result.structuredContent as { error: { code: number; data: Record<string, unknown> } }
+        ).error;
+        expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(error.data.reason).toBe(reason);
+        const hint = (error.data.recovery as { hint: string }).hint;
+        expect(hint).toContain('table_name');
+        expect(text).toContain(`Recovery: ${hint}`);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('does not echo an oversized name into the error message', async () => {
+      setCanvas(new FakeDataCanvas().cast());
+      const err: unknown = await run({
+        target_chembl_id: 'CHEMBL203',
+        table_name: 'x'.repeat(80_000),
+      }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(McpError);
+      expect((err as McpError).message.length).toBeLessThan(500);
+      expect(JSON.stringify((err as McpError).data).length).toBeLessThan(2_000);
+    });
+
+    it('is checked with the canvas disabled too, so one input reads the same on every server', async () => {
+      setCanvas(undefined);
+      await expect(run({ target_chembl_id: 'CHEMBL203', table_name: '1x' })).rejects.toMatchObject({
+        data: { reason: 'identifier_shape' },
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a cursor call', () => {
+    it.each(['jak1_ic50', '1x', 'select', 'a-b'])(
+      'ignores table_name %j: nothing is staged and a supplied canvas is untouched',
+      async (name) => {
+        const fake = new FakeDataCanvas();
+        setCanvas(fake.cast());
+        const { canvasId } = await canvasWithBothViews(fake);
+        const before = tablesOn(fake, canvasId);
+        mockPagedUpstream({
+          honest: 150,
+          rows: Array.from({ length: 150 }, (_, i) => rawActivity(i)),
+          pageSize: 50,
+        });
+        const { structured } = await contract({
+          target_chembl_id: 'CHEMBL203',
+          limit: 5,
+          cursor: encodeCursor({ offset: 5, limit: 5 }),
+          table_name: name,
+          canvas_id: canvasId,
+        });
+        expect(structured).toMatchObject({ spilled: false, canvas_id: null, table_name: null });
+        expect(structured.notice).not.toContain(name);
+        expect(tablesOn(fake, canvasId)).toEqual(before);
+      },
+    );
+  });
+
+  it('advertises table_name as an optional string and names it beside the staged-table guidance', () => {
+    const shape = chemblGetBioactivities.input.shape;
+    expect(shape.table_name.isOptional()).toBe(true);
+    const described = shape.table_name.description ?? '';
+    expect(described).toContain('bioactivities');
+    expect(described).toContain('63');
+    expect(described).toMatch(/lowercase/i);
+    expect(chemblGetBioactivities.description).toContain('table_name');
+    expect(chemblGetBioactivities.output.shape.table_name.description).toContain('table_name');
+  });
+});
+
 describe('chembl_get_bioactivities — upstream page drain', () => {
   it('stages each tied measurement once when tie groups cross page boundaries (#32)', async () => {
     const fake = new FakeDataCanvas();
@@ -2464,11 +2884,11 @@ describe('chembl_get_bioactivities — concurrent spill walk (#16)', () => {
     expect(new Set(requestedOffsets())).toEqual(new Set([0]));
   });
 
-  it('holds the count to the same deadline, requesting no page after it', async () => {
+  it('holds the count to the same deadline, fetching no page beyond the first window', async () => {
     vi.useFakeTimers();
     useSpillDeadline(20_000);
     setCanvas(new FakeDataCanvas().cast());
-    spillCorpus({ honest: 900, rows: TIED_ROWS, stallCount: true });
+    const traffic = spillCorpus({ honest: 900, rows: TIED_ROWS, stallCount: true });
     const { error, elapsedMs } = await settleUnderFakeTimers(
       run({ target_chembl_id: 'CHEMBL203' }),
     );
@@ -2479,7 +2899,9 @@ describe('chembl_get_bioactivities — concurrent spill walk (#16)', () => {
     // The count spends the spill's CHEMBL_SPILL_DEADLINE_MS, not a 45 s budget of its own.
     expect(elapsedMs).toBeGreaterThanOrEqual(20_000);
     expect(elapsedMs).toBeLessThan(25_000);
-    expect(requestedOffsets()).toEqual([]);
+    // Page 0 went out beside the count; the window behind it is the 4 pages the limiter admits.
+    expect(requestedOffsets().sort((a, b) => a - b)).toEqual([0, 50, 100, 150, 200]);
+    expect(traffic.inFlight).toBe(0);
   });
 
   it('fails the call on a page that fails after retries, cancelling the rest and starting none', async () => {
@@ -2707,8 +3129,8 @@ describe('chembl_get_bioactivities — one budget for an inline page (#33)', () 
     vi.useRealTimers();
   });
 
-  it('fails a stalled count inside the budget without requesting the page', async () => {
-    spillCorpus({ honest: 900, rows: TIED_ROWS, stallCount: true });
+  it('fails a stalled count inside the budget, its page already sent beside it', async () => {
+    const traffic = spillCorpus({ honest: 900, rows: TIED_ROWS, stallCount: true });
     const { error, elapsedMs } = await settleUnderFakeTimers(
       run({ target_chembl_id: 'CHEMBL203' }),
     );
@@ -2717,11 +3139,12 @@ describe('chembl_get_bioactivities — one budget for an inline page (#33)', () 
       data: { reason: 'upstream_timeout' },
     });
     expect(elapsedMs).toBeLessThan(60_000);
-    expect(requestedOffsets()).toEqual([]);
+    expect(requestedOffsets()).toEqual([0]);
+    expect(traffic.inFlight).toBe(0);
   });
 
-  it('gives the page only what the count left of the budget', async () => {
-    // The count answers after 40 s; the page then never answers.
+  it('sends the page with the count, so it has the whole budget', async () => {
+    // The count answers after 40 s; the page never answers.
     spillCorpus({ honest: 900, rows: TIED_ROWS, stallAt: [0] });
     const corpus = fetchMock.getMockImplementation() as ReturnType<typeof activityCorpus>;
     const pageStarts: number[] = [];
@@ -2738,8 +3161,443 @@ describe('chembl_get_bioactivities — one budget for an inline page (#33)', () 
     );
     expect(error).toMatchObject({ data: { reason: 'upstream_timeout' } });
     expect(elapsedMs).toBeLessThan(60_000);
-    expect(pageStarts.length).toBeGreaterThan(0);
+    expect(Math.min(...pageStarts)).toBe(0);
     expect(Math.max(...pageStarts)).toBeLessThan(45_000);
+  });
+});
+
+describe('chembl_get_bioactivities — the total count beside page 0 (#78)', () => {
+  const run = (input: Record<string, unknown>, c = ctx()) =>
+    Promise.resolve(chemblGetBioactivities.handler(chemblGetBioactivities.input.parse(input), c));
+
+  /** Every request without a view `order_by` or a spelling lookup: the honest counts. */
+  const countRequests = () =>
+    fetchMock.mock.calls
+      .map((call) => new URL(String(call[0])).searchParams)
+      .filter((params) => !params.has('order_by') && !params.has('standard_type__iexact'));
+
+  /** Unhandled rejections raised while the test ran. */
+  function trackUnhandled(): unknown[] {
+    const seen: unknown[] = [];
+    const record = (reason: unknown) => seen.push(reason);
+    process.on('unhandledRejection', record);
+    onTestFinished(() => {
+      process.off('unhandledRejection', record);
+    });
+    return seen;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  describe('the count request', () => {
+    it('selects activity_id alone and leaves totalCount unchanged', async () => {
+      setCanvas(undefined);
+      spillCorpus({ honest: 900, rows: TIED_ROWS.slice(0, 40) });
+      const result = await run({ target_chembl_id: 'CHEMBL203', limit: 5 });
+      const [count, ...others] = countRequests();
+      expect(countRequests()).toHaveLength(1);
+      expect(count?.getAll('only')).toEqual(['activity_id']);
+      expect(count?.get('limit')).toBe('1');
+      expect(others).toEqual([]);
+      expect(result.totalCount).toBe(900);
+    });
+
+    it('is still sent under potency_view null_potency, whose totalCount spans both views', async () => {
+      setCanvas(undefined);
+      spillCorpus({ honest: 900, rows: TIED_ROWS.slice(0, 3) });
+      const result = await run({ target_chembl_id: 'CHEMBL203', potency_view: 'null_potency' });
+      expect(countRequests()).toHaveLength(1);
+      expect(result.totalCount).toBe(900);
+      expect(result.activities).toHaveLength(3);
+    });
+  });
+
+  describe('under pchembl_value_min', () => {
+    /** The floor's view total, apart from the honest count a request without it would see. */
+    const VIEW_TOTAL = 500;
+
+    it.each([
+      ['inline, canvas disabled', { limit: 25 }, false],
+      [
+        'a cursor page, canvas enabled',
+        { limit: 25, cursor: encodeCursor({ offset: 25, limit: 25 }) },
+        true,
+      ],
+      ['a spill', {}, true],
+    ] as const)(
+      'sends no count on %s, and totalCount is the view total',
+      async (_label, extra, canvas) => {
+        if (canvas) setCanvas(new FakeDataCanvas().cast());
+        else setCanvas(undefined);
+        spillCorpus({ honest: 900, rows: TIED_ROWS });
+        const result = await run({ target_chembl_id: 'CHEMBL203', pchembl_value_min: 6, ...extra });
+        expect(countRequests()).toEqual([]);
+        expect(requestedOffsets().length).toBeGreaterThan(0);
+        expect(result.totalCount).toBe(VIEW_TOTAL);
+        const text = (chemblGetBioactivities.format!(result)[0] as { text: string }).text;
+        expect(text).toContain(`**${VIEW_TOTAL}** measurements total`);
+      },
+    );
+
+    it('still looks up the recorded spelling of a standard_type that matched nothing', async () => {
+      setCanvas(undefined);
+      fetchMock.mockImplementation((input: string | URL) => {
+        const params = new URL(String(input)).searchParams;
+        const variant = params.has('standard_type__iexact');
+        return Promise.resolve(
+          jsonResponse({
+            activities: variant ? [{ ...rawActivity(0), standard_type: 'IC50' }] : [],
+            page_meta: { total_count: variant ? 26600 : 0 },
+          }),
+        );
+      });
+      const c = ctx();
+      const result = await run(
+        { target_chembl_id: 'CHEMBL203', standard_type: 'ic50', pchembl_value_min: 6 },
+        c,
+      );
+      expect(countRequests()).toEqual([]);
+      expect(result.totalCount).toBe(0);
+      expect(
+        fetchMock.mock.calls.filter((call) => String(call[0]).includes('standard_type__iexact')),
+      ).toHaveLength(1);
+      expect(enrichmentOf(c).notice).toContain('Re-call with standard_type: "IC50".');
+    });
+  });
+
+  describe('one deadline for the count and page 0', () => {
+    it('completes an inline page whose count and page each take 25 s inside one 45 s deadline', async () => {
+      vi.useFakeTimers();
+      setCanvas(undefined);
+      const traffic = spillCorpus({
+        honest: 900,
+        rows: TIED_ROWS,
+        countLatencyMs: 25_000,
+        latencyMs: 25_000,
+      });
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203', limit: 25 }),
+      );
+      expect(error).toBeUndefined();
+      expect(value?.totalCount).toBe(900);
+      expect(value?.activities).toHaveLength(25);
+      // In flight together: one 25 s wait, not two.
+      expect(elapsedMs).toBeGreaterThanOrEqual(25_000);
+      expect(elapsedMs).toBeLessThan(30_000);
+      expect(traffic.maxInFlight).toBe(1);
+    });
+
+    it('completes a spill whose count and first page each take 25 s inside one 45 s deadline', async () => {
+      vi.useFakeTimers();
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      spillCorpus({
+        honest: 900,
+        rows: TIED_ROWS,
+        countLatencyMs: 25_000,
+        latencyMs: (offset) => (offset === 0 ? 25_000 : 0),
+      });
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203', limit: 25 }),
+      );
+      // Serial, the first page would start with 20 s left and time out at 45 s.
+      expect(error).toBeUndefined();
+      expect(value?.totalCount).toBe(900);
+      expect(value?.activities).toHaveLength(25);
+      expect(elapsedMs).toBeGreaterThanOrEqual(25_000);
+      expect(elapsedMs).toBeLessThan(30_000);
+    });
+
+    it('stages a whole spill once the count answers, the pages it held already in hand', async () => {
+      vi.useFakeTimers();
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      spillCorpus({ honest: 900, rows: TIED_ROWS, countLatencyMs: 25_000, latencyMs: 2_000 });
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203', limit: 25 }),
+      );
+      expect(error).toBeUndefined();
+      expect(value?.spilled).toBe(true);
+      expect(value?.truncated).toBe(false);
+      expect(value?.staged_row_count).toBe(500);
+      expect(value?.totalCount).toBe(900);
+      expect(elapsedMs).toBeGreaterThanOrEqual(25_000);
+      expect(elapsedMs).toBeLessThan(30_000);
+    });
+
+    it.each([1, 3])(
+      'keeps the page requests in flight to CHEMBL_MAX_CONCURRENT_PAGES (%i) while the count is out',
+      async (concurrency) => {
+        vi.useFakeTimers();
+        setCanvas(new FakeDataCanvas().cast());
+        const countTraffic = corpusTraffic();
+        const traffic = spillCorpus({
+          honest: 900,
+          rows: TIED_ROWS,
+          concurrency,
+          countLatencyMs: 20_000,
+          countTraffic,
+          latencyMs: 2_000,
+        });
+        const { value, error } = await settleUnderFakeTimers(
+          run({ target_chembl_id: 'CHEMBL203' }),
+        );
+        expect(error).toBeUndefined();
+        expect(value?.staged_row_count).toBe(500);
+        expect(countTraffic.maxInFlight).toBe(1);
+        expect(traffic.maxInFlight).toBeGreaterThanOrEqual(1);
+        expect(traffic.maxInFlight).toBeLessThanOrEqual(concurrency);
+      },
+    );
+
+    it('stages nothing until the count has answered, though the pages are in hand', async () => {
+      vi.useFakeTimers();
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      const traffic = spillCorpus({ honest: 900, rows: TIED_ROWS, countLatencyMs: 20_000 });
+      const settled = settleUnderFakeTimers(run({ target_chembl_id: 'CHEMBL203' }));
+      await vi.advanceTimersByTimeAsync(19_000);
+      // Page 0 landed and the window behind it is in hand, yet no canvas was minted.
+      expect(traffic.answered).toContain(0);
+      expect(fake.countForTenant({ tenantId: 'default' })).toBe(0);
+      const { value } = await settled;
+      expect(value?.spilled).toBe(true);
+      expect(fake.countForTenant({ tenantId: 'default' })).toBe(1);
+    });
+  });
+
+  describe('a zero count', () => {
+    const NOTHING = 'No measurements matched.';
+
+    it('answers inline without waiting for page 0, cancelling it', async () => {
+      vi.useFakeTimers();
+      setCanvas(undefined);
+      const traffic = spillCorpus({
+        honest: 0,
+        rows: [],
+        countLatencyMs: 2_000,
+        stallAt: [0],
+      });
+      const c = ctx();
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203' }, c),
+      );
+      expect(error).toBeUndefined();
+      expect(value?.totalCount).toBe(0);
+      expect(value?.activities).toEqual([]);
+      expect(elapsedMs).toBeLessThan(5_000);
+      expect(traffic.aborted).toBe(1);
+      expect(traffic.inFlight).toBe(0);
+      expect(enrichmentOf(c).notice).toContain(NOTHING);
+    });
+
+    it('answers a spill without minting a canvas or staging, cancelling page 0', async () => {
+      vi.useFakeTimers();
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      const traffic = spillCorpus({ honest: 0, rows: [], countLatencyMs: 2_000, stallAt: [0] });
+      const { value, error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203' }),
+      );
+      expect(error).toBeUndefined();
+      expect(value).toMatchObject({
+        totalCount: 0,
+        spilled: false,
+        canvas_id: null,
+        table_name: null,
+        staged_row_count: null,
+      });
+      expect(elapsedMs).toBeLessThan(5_000);
+      expect(traffic.aborted).toBe(1);
+      expect(traffic.inFlight).toBe(0);
+      expect(fake.countForTenant({ tenantId: 'default' })).toBe(0);
+    });
+
+    it('re-stages the supplied canvas_id view table empty, with the declared schema', async () => {
+      vi.useFakeTimers();
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      const existing = await fake.acquire(undefined, { tenantId: 'default' });
+      await existing.registerTable('bioactivities', [{ activity_id: 1 }]);
+      const traffic = spillCorpus({ honest: 0, rows: [], countLatencyMs: 2_000, stallAt: [0] });
+      const c = ctx();
+      const { value, error } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203', canvas_id: existing.canvasId }, c),
+      );
+      expect(error).toBeUndefined();
+      expect(value).toMatchObject({
+        totalCount: 0,
+        canvas_id: existing.canvasId,
+        table_name: 'bioactivities',
+        staged_row_count: 0,
+      });
+      const table = fake.canvases.get(existing.canvasId)?.tables.get('bioactivities');
+      expect(table?.rows).toEqual([]);
+      expect(table?.columns).toHaveLength(27);
+      expect(traffic.aborted).toBe(1);
+      expect(enrichmentOf(c).notice).toContain(`"bioactivities" on canvas ${existing.canvasId}`);
+    });
+
+    it('still names the recorded spelling of a standard_type that matched nothing', async () => {
+      vi.useFakeTimers();
+      setCanvas(undefined);
+      const corpus = activityCorpus({ honest: 0, rows: [], stallAt: [0] });
+      fetchMock.mockImplementation((input: string | URL, init?: RequestInit) =>
+        new URL(String(input)).searchParams.has('standard_type__iexact')
+          ? Promise.resolve(
+              jsonResponse({
+                activities: [{ ...rawActivity(0), standard_type: 'IC50' }],
+                page_meta: { total_count: 26600 },
+              }),
+            )
+          : corpus(input, init),
+      );
+      const c = ctx();
+      const { value, error } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203', standard_type: 'ic50' }, c),
+      );
+      expect(error).toBeUndefined();
+      expect(value?.totalCount).toBe(0);
+      expect(enrichmentOf(c).notice).toContain('Re-call with standard_type: "IC50".');
+    });
+  });
+
+  describe('a failed count', () => {
+    it('fails a spill as the count failed, cancelling page 0 and minting no canvas', async () => {
+      vi.useFakeTimers();
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      const unhandled = trackUnhandled();
+      const traffic = spillCorpus({ honest: 900, rows: TIED_ROWS, latencyMs: 10_000 });
+      const corpus = fetchMock.getMockImplementation() as ReturnType<typeof activityCorpus>;
+      fetchMock.mockImplementation((input: string | URL, init?: RequestInit) =>
+        new URL(String(input)).searchParams.has('order_by')
+          ? corpus(input, init)
+          : Promise.resolve(jsonResponse({ error_message: 'Bad request.' }, 400)),
+      );
+      const { error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203' }),
+      );
+      expect(error).toMatchObject(REJECTED);
+      expect(elapsedMs).toBeLessThan(10_000);
+      expect(traffic.aborted).toBe(1);
+      expect(traffic.inFlight).toBe(0);
+      expect(fake.countForTenant({ tenantId: 'default' })).toBe(0);
+      await nextMacrotask();
+      expect(unhandled).toEqual([]);
+    });
+
+    it('fails a hung count at the deadline with the pages in hand, minting no canvas and leaving nothing in flight', async () => {
+      vi.useFakeTimers();
+      useSpillDeadline(20_000);
+      const fake = new FakeDataCanvas();
+      setCanvas(fake.cast());
+      const countTraffic = corpusTraffic();
+      const traffic = spillCorpus({
+        honest: 900,
+        rows: TIED_ROWS,
+        stallCount: true,
+        countTraffic,
+      });
+      const { error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203' }),
+      );
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { reason: 'upstream_timeout' },
+      });
+      expect(elapsedMs).toBeGreaterThanOrEqual(20_000);
+      expect(elapsedMs).toBeLessThan(25_000);
+      // Page 0 and the window behind it landed, and none of it was staged.
+      expect(traffic.answered).toContain(0);
+      expect(fake.countForTenant({ tenantId: 'default' })).toBe(0);
+      expect(countTraffic.inFlight).toBe(0);
+      expect(traffic.inFlight).toBe(0);
+    });
+
+    it('fails an inline page as the count failed, cancelling page 0', async () => {
+      vi.useFakeTimers();
+      setCanvas(undefined);
+      const unhandled = trackUnhandled();
+      const traffic = spillCorpus({ honest: 900, rows: TIED_ROWS, stallAt: [0] });
+      const corpus = fetchMock.getMockImplementation() as ReturnType<typeof activityCorpus>;
+      fetchMock.mockImplementation((input: string | URL, init?: RequestInit) =>
+        new URL(String(input)).searchParams.has('order_by')
+          ? corpus(input, init)
+          : Promise.resolve(jsonResponse({ error_message: 'Bad request.' }, 400)),
+      );
+      const { error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203' }),
+      );
+      expect(error).toMatchObject(REJECTED);
+      expect(elapsedMs).toBeLessThan(5_000);
+      expect(traffic.aborted).toBe(1);
+      await nextMacrotask();
+      expect(unhandled).toEqual([]);
+    });
+  });
+
+  describe('a failed page 0', () => {
+    it.each([
+      ['an inline page', undefined],
+      ['a spill', new FakeDataCanvas()],
+    ] as const)('on %s cancels the count, with no unhandled rejection', async (_label, fake) => {
+      vi.useFakeTimers();
+      setCanvas(fake?.cast());
+      const unhandled = trackUnhandled();
+      const countTraffic = corpusTraffic();
+      spillCorpus({
+        honest: 900,
+        rows: TIED_ROWS,
+        countLatencyMs: 20_000,
+        countTraffic,
+        failAt: { offset: 0, status: 400 },
+      });
+      const { error, elapsedMs } = await settleUnderFakeTimers(
+        run({ target_chembl_id: 'CHEMBL203' }),
+      );
+      expect(error).toMatchObject(REJECTED);
+      expect(elapsedMs).toBeLessThan(20_000);
+      expect(countTraffic.aborted).toBe(1);
+      expect(countTraffic.inFlight).toBe(0);
+      if (fake) expect(fake.countForTenant({ tenantId: 'default' })).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await nextMacrotask();
+      expect(unhandled).toEqual([]);
+    });
+
+    it("rethrows the caller's cancellation while both requests are out, leaving none in flight", async () => {
+      vi.useFakeTimers();
+      setCanvas(new FakeDataCanvas().cast());
+      const countTraffic = corpusTraffic();
+      const traffic = spillCorpus({
+        honest: 900,
+        rows: TIED_ROWS,
+        stallCount: true,
+        stallAt: [0],
+        countTraffic,
+      });
+      const caller = new AbortController();
+      const c = createMockContext({
+        tenantId: 'default',
+        errors: chemblGetBioactivities.errors,
+        signal: caller.signal,
+      });
+      const running = run({ target_chembl_id: 'CHEMBL203' }, c);
+      const outcome = running.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(traffic.inFlight).toBe(1);
+      expect(countTraffic.inFlight).toBe(1);
+      caller.abort(new Error('caller went away'));
+      expect(String(await outcome)).toContain('caller went away');
+      expect(traffic.inFlight).toBe(0);
+      expect(countTraffic.inFlight).toBe(0);
+    });
   });
 });
 
@@ -3645,22 +4503,80 @@ describe('chembl_get_bioactivities — comments, variant, and source document (#
     }
   });
 
-  it.each(['wild_type', 'WILD_TYPE', ' Wild_Type '])(
-    'reads %j as the rows that record no variant, on every request',
-    async (variant) => {
-      setCanvas(new FakeDataCanvas().cast());
-      serveView(120);
+  it.each([
+    ['w t', 'w t'],
+    ['w-t', 'w-t'],
+    [' wild ', 'wild'],
+    ['wild type 2', 'wild type 2'],
+    ['wildtypes', 'wildtypes'],
+    ['wild,type', 'wild,type'],
+    ['wtx', 'wtx'],
+  ])(
+    'keeps %j out of the wild-type reading, sent as the recorded string %j',
+    async (variant, sent) => {
+      setCanvas(undefined);
+      serveView();
       const { requests, variant: echoed } = await requestsFor({
         target_chembl_id: 'CHEMBL203',
         variant,
+        limit: 5,
       });
-      // The count and the 30-page spill walk.
-      expect(requests).toHaveLength(31);
+      expect(requests.length).toBeGreaterThanOrEqual(2);
       for (const params of requests) {
-        expect(params.get('assay_variant_mutation__isnull')).toBe('true');
-        expect(params.has('assay_variant_mutation__iexact')).toBe(false);
+        expect(params.get('assay_variant_mutation__iexact')).toBe(sent);
+        expect(params.has('assay_variant_mutation__isnull')).toBe(false);
       }
-      expect(echoed).toBe('wild_type');
+      expect(echoed).toBe(sent);
+    },
+  );
+
+  it.each([
+    'wild_type',
+    'WILD_TYPE',
+    ' Wild_Type ',
+    'wild type',
+    'Wild-Type',
+    'wildtype',
+    'WildType',
+    'wt',
+    'WT',
+    ' wild  type ',
+    'wild \t- _type',
+  ])('reads %j as the rows that record no variant, on every request', async (variant) => {
+    setCanvas(new FakeDataCanvas().cast());
+    serveView(120);
+    const { requests, variant: echoed } = await requestsFor({
+      target_chembl_id: 'CHEMBL203',
+      variant,
+    });
+    // The count and the 30-page spill walk.
+    expect(requests).toHaveLength(31);
+    for (const params of requests) {
+      expect(params.get('assay_variant_mutation__isnull')).toBe('true');
+      expect(params.has('assay_variant_mutation__iexact')).toBe(false);
+    }
+    expect(echoed).toBe('wild_type');
+  });
+
+  it.each(['wild type', 'WT'])(
+    'sends the %j wild-type reading on an inline page and a cursor page too',
+    async (variant) => {
+      setCanvas(undefined);
+      for (const extra of [{}, { cursor: encodeCursor({ offset: 4, limit: 5 }) }]) {
+        serveView();
+        const { requests, variant: echoed } = await requestsFor({
+          target_chembl_id: 'CHEMBL203',
+          variant,
+          limit: 5,
+          ...extra,
+        });
+        expect(requests.length).toBeGreaterThanOrEqual(2);
+        for (const params of requests) {
+          expect(params.get('assay_variant_mutation__isnull')).toBe('true');
+          expect(params.has('assay_variant_mutation__iexact')).toBe(false);
+        }
+        expect(echoed).toBe('wild_type');
+      }
     },
   );
 
@@ -3714,9 +4630,11 @@ describe('chembl_get_bioactivities — comments, variant, and source document (#
     const underVariant =
       'No measurements matched. Broaden the filters (drop variant), or check the ID.';
     expect(await noticeFor('T790M,L858R')).toBe(
-      `${underVariant} variant must equal a recorded variant string whole, case-insensitively, in the order ChEMBL records it: "L858R,T790M" matches its rows, while "T790M,L858R" and a lone "L858R" do not. Re-call without variant and read assay_variant_mutation on the rows for the recorded strings.`,
+      `${underVariant} variant must equal a recorded variant string whole, case-insensitively, in the order ChEMBL records it: "L858R,T790M" matches its rows, while "T790M,L858R" and a lone "L858R" do not. Re-call without variant and read assay_variant_mutation on the rows for the recorded strings. For measurements with no recorded variant, use variant: "wild_type".`,
     );
-    expect(await noticeFor('wild_type')).toBe(underVariant);
+    for (const spelling of ['wild_type', 'wild type', 'WT']) {
+      expect(await noticeFor(spelling)).toBe(underVariant);
+    }
     expect(await noticeFor()).toBe(
       'No measurements matched. No filter narrowed the query, so check the ID.',
     );
@@ -3808,6 +4726,18 @@ describe('chembl_get_bioactivities — comments, variant, and source document (#
         1_250,
         (n: number) => `a${' '.repeat(n)}b`,
         (n: number) => `a${' '.repeat(n)}b`,
+      ],
+      [
+        'a wild-type opener with a separator run and no closer',
+        1_250,
+        (n: number) => `wild${' _-'.repeat(n / 3)}typ`,
+        (n: number) => `wild${' _-'.repeat(n / 3)}typ`,
+      ],
+      [
+        'a wild-type opener with breaks throughout',
+        1_250,
+        (n: number) => `wild${'  \r\n'.repeat(n / 4)}x`,
+        (n: number) => `wild${'  \r\n'.repeat(n / 4)}x`,
       ],
       [
         'separators throughout',
@@ -3942,7 +4872,7 @@ describe('chembl_get_bioactivities — the zero-match notice names every filter 
 
   it('keeps the variant guidance after the filters it names', async () => {
     expect(await noticeFor({ organism: 'Homo sapiens', variant: 'T790M,L858R' })).toBe(
-      'No measurements matched. organism "Homo sapiens" must equal the target organism as ChEMBL records it, a scientific name such as "Homo sapiens" in any case: re-call without organism first, then read target_organism on the rows for the name it records. Otherwise broaden the other filters (drop variant), or check the ID. variant must equal a recorded variant string whole, case-insensitively, in the order ChEMBL records it: "L858R,T790M" matches its rows, while "T790M,L858R" and a lone "L858R" do not. Re-call without variant and read assay_variant_mutation on the rows for the recorded strings.',
+      'No measurements matched. organism "Homo sapiens" must equal the target organism as ChEMBL records it, a scientific name such as "Homo sapiens" in any case: re-call without organism first, then read target_organism on the rows for the name it records. Otherwise broaden the other filters (drop variant), or check the ID. variant must equal a recorded variant string whole, case-insensitively, in the order ChEMBL records it: "L858R,T790M" matches its rows, while "T790M,L858R" and a lone "L858R" do not. Re-call without variant and read assay_variant_mutation on the rows for the recorded strings. For measurements with no recorded variant, use variant: "wild_type".',
     );
   });
 });
