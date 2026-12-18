@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.3](changelog/0.7.x/0.7.3.md) — 2026-12-18
+
+chembl_search_molecules reads a list of molecule IDs in one call, chembl_get_drug_info can list a drug family's forms, and chembl_get_bioactivities can stage cohorts under names you choose. Eight fixes cover rate-limit reporting, ID lookups under max_phase_min, and pasted input.
+
 ## [0.7.2](changelog/0.7.x/0.7.2.md) — 2026-12-17
 
 An exact-structure miss in chembl_search_molecules now says what ChEMBL holds with the same connectivity, a ChEMBL read slower than the 30 s request timeout can finish inside the call's 45 s budget, and notices render in content[] as written.
