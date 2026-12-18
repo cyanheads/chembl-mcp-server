@@ -1,6 +1,6 @@
 # chembl-mcp-server - Directory Structure
 
-Generated on: 2026-12-16 20:12:35
+Generated on: 2026-12-18 14:19:49
 
 ```text
 chembl-mcp-server/
@@ -177,6 +177,7 @@ chembl-mcp-server/
 │   │   │   ├── chembl-service.ts
 │   │   │   ├── drug-search.ts
 │   │   │   ├── molecule-identifiers.ts
+│   │   │   ├── search-text.ts
 │   │   │   └── types.ts
 │   │   └── canvas-accessor.ts
 │   └── index.ts
@@ -193,7 +194,8 @@ chembl-mcp-server/
 │   │   ├── chembl-coercion.test.ts
 │   │   ├── chembl-service-fetch.test.ts
 │   │   ├── chembl-service.test.ts
-│   │   └── drug-search.test.ts
+│   │   ├── drug-search.test.ts
+│   │   └── search-text.test.ts
 │   ├── tools/
 │   │   ├── chembl-bioactivities-preview-limit.test.ts
 │   │   ├── chembl-bioactivities-spill-cap.test.ts

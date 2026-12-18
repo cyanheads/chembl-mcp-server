@@ -1,6 +1,6 @@
 # SQL recipes for chembl_dataframe_query
 
-DuckDB SQL over the tables `chembl_get_bioactivities` stages: `bioactivities` (the `potency_ranked` view) and `bioactivities_null_potency`. Both have the same columns; `chembl_dataframe_describe` lists them. Swap in your own IDs.
+DuckDB SQL over the tables `chembl_get_bioactivities` stages: `bioactivities` (the `potency_ranked` view) and `bioactivities_null_potency`, or the `table_name` a call set. Every table has the same columns; `chembl_dataframe_describe` lists them. Swap in your own IDs.
 
 ## Leads on one target, per parent compound
 
@@ -64,6 +64,21 @@ WHERE target_chembl_id IN ('CHEMBL1862', 'CHEMBL1936') AND assay_variant_mutatio
 GROUP BY ALL
 HAVING COUNT(DISTINCT target_chembl_id) = 2
 ORDER BY 1
+```
+
+## Selectivity across two named cohorts
+
+Stage each target with its own `table_name` on one `canvas_id`, with the same `standard_type`, `assay_type: "B"`, and `variant: "wild_type"` on both (here `jak1_ic50` and `jak2_ic50`). Medians are per parent compound, so a drug and its salts merge; a positive `delta` favors the first target.
+
+```sql
+WITH jak1 AS (
+  SELECT parent_molecule_chembl_id, MEDIAN(pchembl_value) AS p FROM jak1_ic50 WHERE potential_duplicate IS NOT TRUE GROUP BY 1
+), jak2 AS (
+  SELECT parent_molecule_chembl_id, MEDIAN(pchembl_value) AS p FROM jak2_ic50 WHERE potential_duplicate IS NOT TRUE GROUP BY 1
+)
+SELECT parent_molecule_chembl_id, jak1.p AS jak1_p, jak2.p AS jak2_p, jak1.p - jak2.p AS delta
+FROM jak1 JOIN jak2 USING (parent_molecule_chembl_id)
+ORDER BY delta DESC
 ```
 
 ## All evidence for one target, ranked and inactive together
