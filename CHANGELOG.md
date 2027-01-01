@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-31 · ⚠️ Breaking
+
+Trace drug metabolism, check structural alerts by molecule and filter bioactivities before staging. DataCanvas restricts SQL plan serialization and histogram table sources.
+
 ## [0.7.3](changelog/0.7.x/0.7.3.md) — 2026-12-18
 
 chembl_search_molecules reads a list of molecule IDs in one call, chembl_get_drug_info can list a drug family's forms, and chembl_get_bioactivities can stage cohorts under names you choose. Eight fixes cover rate-limit reporting, ID lookups under max_phase_min, and pasted input.

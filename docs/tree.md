@@ -1,6 +1,6 @@
 # chembl-mcp-server - Directory Structure
 
-Generated on: 2027-01-01 03:28:43
+Generated on: 2027-01-01 03:50:42
 
 ```text
 chembl-mcp-server/
@@ -31,6 +31,7 @@ chembl-mcp-server/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
+│   ├── 0.8.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

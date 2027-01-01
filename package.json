@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/chembl-mcp-server",
-  "version": "0.7.3",
+  "version": "0.8.0",
   "mcpName": "io.github.cyanheads/chembl-mcp-server",
   "description": "Link compounds to protein targets, rank bioactivity (IC50/Ki/EC50), and explore drug mechanisms, indications, metabolism and structural alerts in ChEMBL via MCP. STDIO or Streamable HTTP.",
   "type": "module",
