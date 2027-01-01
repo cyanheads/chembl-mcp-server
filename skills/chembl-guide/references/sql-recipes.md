@@ -2,9 +2,13 @@
 
 DuckDB SQL over the tables `chembl_get_bioactivities` stages: `bioactivities` (the `potency_ranked` view) and `bioactivities_null_potency`, or the `table_name` a call set. Every table has the same columns; `chembl_dataframe_describe` lists them. Swap in your own IDs.
 
+For these recipes, set `table_name: "bioactivities"` on the first ranked call so even a small result stages. For the other view, reuse the returned `canvas_id` with `potency_view: "null_potency"` and omit `table_name`. Check `truncated` on each table before aggregating. A cursor page cannot stage.
+
+Apply `document_year_min` and `document_year_max` (inclusive), `data_validity` and `standard_relation` before staging to keep relevant rows inside the spill bounds. For example, select `with_comment` to review annotations, including manual validations. Search `null_potency` for censored values such as `>=` (`≥` on input).
+
 ## Leads on one target, per parent compound
 
-Stage the target with one `standard_type` and `variant: "wild_type"` first. Grouping on `parent_molecule_chembl_id` merges a drug with its salts, and `potential_duplicate IS NOT TRUE` drops values likely re-cited from an earlier document (a null flag stays in).
+Stage the target with one `standard_type` and `variant: "wild_type"` first. Grouping on `parent_molecule_chembl_id` merges a drug with its salts, and `potential_duplicate IS NOT TRUE` drops values likely re-cited from an earlier document (a null flag stays in). For only explicit zero flags, use `exclude_duplicates: true` before staging. That also excludes unknown flags.
 
 ```sql
 SELECT parent_molecule_chembl_id, COUNT(*) AS n, MEDIAN(pchembl_value) AS med_p, COUNT(DISTINCT document_chembl_id) AS docs

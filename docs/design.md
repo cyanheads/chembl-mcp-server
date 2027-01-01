@@ -15,24 +15,21 @@ Display identity is the hyphenated repo name **`chembl-mcp-server`** on every su
 
 | Tool | Summary | readOnlyHint | openWorldHint | Key inputs | Output shape |
 |---|---|---|---|---|---|
-| `chembl_search_molecules` | Discovery entry point. Find compounds by name / ChEMBL ID / InChIKey, or run a structure search (exact \| similarity \| substructure) from a SMILES. `search_type` defaults to `name`; `structure` is required when `search_type` is `exact`, `similarity`, or `substructure`. At least one of `query`, `structure`, or `molecule_chembl_ids` must be supplied; `molecule_chembl_ids` (the first 100 distinct IDs, one `/molecule.json?molecule_chembl_id__in=…&only=…` request, rows in the order given) cannot be combined with `query` or `structure`. Each `search_type` reads one of `query` and `structure`, and only `similarity` reads `similarity_threshold`; an input the chosen type ignores is named in the notice rather than dropped silently. `exact` matches ChEMBL's canonical SMILES: a miss is an empty page, and its notice says what one `flexmatch` lookup found: the compounds ChEMBL holds with the same connectivity, none, or why it could not tell. A miss never fails as `not_found`. A zero-hit `substructure` search whose `structure` carries `/` or `\` E/Z markers gets a notice naming the marker-free SMILES in place of the generic broaden hint (ChEMBL's substructure search matches none with the markers); the query is sent unchanged. | `true` | `true` | `query?`, `structure?`, `molecule_chembl_ids?`, `search_type` (default `name`), `similarity_threshold?` (integer 40–100, default 70), `max_phase_min?` (applies to every `search_type`, to an ID or InChIKey `query`, and to `molecule_chembl_ids`), `limit` (cap 100; up to 10,000 clamps to 100 with a notice), `cursor?` | `{ molecules[], nextCursor?, not_found_ids[]?, deferred_ids[]? }` (the two ID lists present only on a `molecule_chembl_ids` call) — ChEMBL ID, pref_name, canonical SMILES, formula, MW, AlogP, RO5 violations, QED, max_phase, family parent_chembl_id, (similarity score 0–100 when structure search); `totalCount`/`totalCountCapped`/`truncated`/`shown`/`cap` via enrichment — `totalCountCapped` marks a total equal to ChEMBL's name (10,000) or substructure (30,000) search ceiling, a lower bound, with a notice on every page of that search; ChEMBL applies `max_phase_min` to only the first 30,000 substructure hits, so a filtered substructure total from a structure that reaches that ceiling is a lower bound too, flagged the same way |
-| `chembl_get_bioactivities` | **Flagship.** Bioactivity measurements scoped by molecule, target, assay, or source document. Combine any of the four IDs to require every supplied predicate. An empty scope raises `missing_filter`. `include_alternate_forms` (default `false`) fetches `/molecule/{molecule_chembl_id}`, resolves its parent by the shared rule (§ Domain types), and swaps `molecule_chembl_id` for `parent_molecule_chembl_id` in the shared filter params, so the count, both views, cursor pages, and the spill read the whole family; set without `molecule_chembl_id` it is an `alternate_forms_without_molecule` error. IDs reach the filters trimmed and uppercased (Design Decisions, input normalization); without `include_alternate_forms`, a `molecule_chembl_id` that is no ChEMBL ID is a `not_a_chembl_id` error, since the exact filter could only answer zero rows. Filters by standard_type (exact, case included — a zero-row result triggers one best-effort `standard_type__iexact` lookup that names a recorded case variant in the notice), potency, assay type (a code or ChEMBL's name for it, mapped to the code), organism, and assay variant (`variant`: wild type, read as `wild_type`, `wild type`, `wild-type`, `wildtype`, or `wt` in any case (`parseVariant`, one anchored regex) → `assay_variant_mutation__isnull=true`; any other value, with the spaces beside `,` / `/` removed → `assay_variant_mutation__iexact`, the whole recorded string — ChEMBL refuses `contains` / `startswith` / `regex` on the field). `potency_view` selects which side of the `pchembl_value` presence split is retrieved: `potency_ranked` (default, `pchembl_value__isnull=false`, ranked most-potent-first with ties broken on `activity_id`) or `null_potency` (`pchembl_value__isnull=true`, the rows the ranked view excludes, in `activity_id` order). Either view is walked by offset on that total order. `totalCount` spans both (a separate `limit:1` call selecting `activity_id` alone, no isnull filter, sent beside page 0 on the call's one deadline; not sent when `pchembl_value_min` is set, where it equals the view total from page 0). Large sets spill to DataCanvas, one table per view (or under the caller's `table_name`), capped at `CHEMBL_MAX_SPILL_ROWS`; a canvas is minted only on a spill, and a supplied `canvas_id` has the call's table re-staged on every non-cursor call, a spill replacing its table only once it succeeds. `table_name` is trimmed and lowercased (blank reads as omitted), must pass the canvas's identifier rule (≤63 characters, not a reserved keyword; `identifier_shape` / `identifier_reserved` `ValidationError`s before any upstream request), and is ignored on a `cursor` call. Whenever a call stages nothing (the canvas off, or an inline fit with no `canvas_id`), `cursor` / `nextCursor` walk the view a page at a time; a cursor page is always served inline and never stages, canvas or not. | `true` | `true` | at least one of `molecule_chembl_id?` / `target_chembl_id?` / `assay_chembl_id?` / `document_chembl_id?`, `include_alternate_forms` (default `false`), `standard_type?`, `pchembl_value_min?`, `assay_type?`, `organism?`, `variant?`, `potency_view` (default `potency_ranked`), `limit` (cap 1,000; up to 10,000 clamps to 1,000 with a notice), `canvas_id?`, `table_name?` (names the staged table), `cursor?` | `{ activities[], totalCount, potency_view, spilled, canvas_id, table_name, staged_row_count, truncated, truncated_by, canvasDisabled, nextCursor? }` per-measurement: molecule (ID, name, family parent), target, assay (ID, type, description, BAO format, variant mutation + accession), standard_type/relation/value/units, pchembl_value, raw type/value/units/relation, activity_comment, data_validity_comment, potential_duplicate, source document ID + year (assay confidence comes from `chembl_get_assay`, the paper from `chembl_get_documents`) |
+| `chembl_search_molecules` | Discovery entry point. Find compounds by name / ChEMBL ID / InChIKey, or run a structure search (exact \| similarity \| substructure) from a SMILES. `search_type` defaults to `name`; `structure` is required when `search_type` is `exact`, `similarity`, or `substructure`. At least one of `query`, `structure`, or `molecule_chembl_ids` must be supplied; `molecule_chembl_ids` (the first 100 distinct IDs, one `/molecule.json?molecule_chembl_id__in=…&only=…` request, rows in the order given) cannot be combined with `query` or `structure`. Each `search_type` reads one of `query` and `structure`, and only `similarity` reads `similarity_threshold`; an input the chosen type ignores is named in the notice rather than dropped silently. `exact` matches ChEMBL's canonical SMILES: a miss is an empty page, and its notice says what one `flexmatch` lookup found: the compounds ChEMBL holds with the same connectivity, none, or why it could not tell. A miss never fails as `not_found`. A first-page `substructure` miss suggests the marker-free SMILES only when directional bonds mark both ends of the same double bond, including across branches and ring closures. Send the input unchanged. | `true` | `true` | `query?`, `structure?`, `molecule_chembl_ids?`, `search_type` (default `name`), `similarity_threshold?` (integer 40–100, default 70), `max_phase_min?` (applies to every `search_type`, to an ID or InChIKey `query`, and to `molecule_chembl_ids`), `limit` (cap 100; up to 10,000 clamps to 100 with a notice), `cursor?` | `{ molecules[], nextCursor?, not_found_ids[]?, deferred_ids[]? }` (the two ID lists present only on a `molecule_chembl_ids` call) — ChEMBL ID, pref_name, canonical SMILES, formula, MW, AlogP, RO5 violations, QED, max_phase, family parent_chembl_id, (similarity score 0–100 when structure search); `totalCount`/`totalCountCapped`/`truncated`/`shown`/`cap` via enrichment — `totalCountCapped` marks a total equal to ChEMBL's name (10,000) or substructure (30,000) search ceiling, a lower bound, with a notice on every page of that search; ChEMBL applies `max_phase_min` to only the first 30,000 substructure hits, so a filtered substructure total from a structure that reaches that ceiling is a lower bound too, flagged the same way |
+| `chembl_get_bioactivities` | **Flagship.** Bioactivity measurements scoped by molecule, target, assay, or source document. Combine any of the four IDs to require every supplied predicate. An empty scope raises `missing_filter`. `include_alternate_forms` (default `false`) fetches `/molecule/{molecule_chembl_id}`, resolves its parent by the shared rule (§ Domain types), and swaps `molecule_chembl_id` for `parent_molecule_chembl_id` in the shared filter params, so the count, both views, cursor pages, and the spill read the whole family; set without `molecule_chembl_id` it is an `alternate_forms_without_molecule` error. IDs reach the filters trimmed and uppercased (Design Decisions, input normalization); without `include_alternate_forms`, a `molecule_chembl_id` that is no ChEMBL ID is a `not_a_chembl_id` error, since the exact filter could only answer zero rows. Filters by standard_type (exact, case included — a zero-row result triggers one best-effort `standard_type__iexact` lookup that names a recorded case variant in the notice), potency, assay type (a code or ChEMBL's name for it, mapped to the code), organism, and assay variant (`variant`: wild type, read as `wild_type`, `wild type`, `wild-type`, `wildtype`, or `wt` in any case (`parseVariant`, one anchored regex) → `assay_variant_mutation__isnull=true`; any other value, with the spaces beside `,` / `/` removed → `assay_variant_mutation__iexact`, the whole recorded string — ChEMBL refuses `contains` / `startswith` / `regex` on the field). `potency_view` selects which side of the `pchembl_value` presence split is retrieved: `potency_ranked` (default, `pchembl_value__isnull=false`, ranked most-potent-first with ties broken on `activity_id`) or `null_potency` (`pchembl_value__isnull=true`, the rows the ranked view excludes, in `activity_id` order). Either view is walked by offset on that total order. `totalCount` spans both (a separate `limit:1` call selecting `activity_id` alone, no isnull filter, sent beside page 0 on the call's one deadline; not sent when `pchembl_value_min` is set, where it equals the view total from page 0). Large sets spill to DataCanvas, one table per view (or under the caller's `table_name`), capped at `CHEMBL_MAX_SPILL_ROWS`; a new canvas is minted on spill or explicit `table_name`, and a supplied `canvas_id` has the call's table re-staged on every non-cursor call, a spill replacing its table only once it succeeds. `table_name` is trimmed and lowercased (blank reads as omitted), must pass the canvas's identifier rule (≤63 characters, not a reserved keyword; `identifier_shape` / `identifier_reserved` `ValidationError`s before any upstream request), and is ignored on a `cursor` call. Whenever a call stages nothing (the canvas off, or an inline fit with neither `canvas_id` nor `table_name`), `cursor` / `nextCursor` walk the view a page at a time; a cursor page is always served inline and never stages, canvas or not. | `true` | `true` | at least one of `molecule_chembl_id?` / `target_chembl_id?` / `assay_chembl_id?` / `document_chembl_id?`, `include_alternate_forms` (default `false`), `standard_type?`, `pchembl_value_min?`, `assay_type?`, `organism?`, `variant?`, `exclude_duplicates?`, `data_validity?`, `standard_relation?`, `document_year_min?`, `document_year_max?`, `potency_view` (default `potency_ranked`), `limit` (cap 1,000; up to 10,000 clamps to 1,000 with a notice), `canvas_id?`, `table_name?` (names the staged table), `cursor?` | `{ activities[], totalCount, potency_view, spilled, canvas_id, table_name, staged_row_count, truncated, truncated_by, canvasDisabled, nextCursor? }` per-measurement: molecule (ID, name, family parent), target, assay (ID, type, description, BAO format, variant mutation + accession), standard_type/relation/value/units, pchembl_value, raw type/value/units/relation, activity_comment, data_validity_comment, potential_duplicate, source document ID + year (assay confidence comes from `chembl_get_assay`, the paper from `chembl_get_documents`) |
 | `chembl_search_targets` | Resolve a protein/gene/UniProt accession → ChEMBL target ID that `get_bioactivities` needs. At least one of `query`, `accession`, or `gene_symbol` must be supplied; omitting all fails as `missing_input` (`InvalidParams`). A `query` that is a ChEMBL target ID in any case (`CHEMBL203`) routes to the exact `target_chembl_id` filter and reads that one target, since no preferred name contains `CHEMBL`; a text query merges the preferred-name and component-synonym predicates by target ID. With `gene_symbol`, the text query narrows the preferred name. Legacy cursors finish their original walk. | `true` | `true` | `query?` (a name, or a target ID), `accession?` (uppercased), `gene_symbol?`, `organism?`, `target_type?` (uppercased), `limit` (cap 100; up to 10,000 clamps to 100 with a notice), `cursor?` | `{ targets[], nextCursor? }` — target_chembl_id, pref_name, target_type, organism, component accessions + gene symbols; `totalCount`/`truncated`/`shown`/`cap` via enrichment |
-| `chembl_get_drug_info` | Pharmacology for a drug (molecule): mechanism(s) of action, molecular target(s), action type, max phase, first-approval year, withdrawal and boxed-warning status with ChEMBL's warning records, cited indications and mechanisms. `indication_phase_min` filters source rows before their family merge. `sections` selects which of the three lists are read; a list left out is counted with a one-row request instead (§ Design Decisions). `molecule_chembl_id` comes from `chembl_search_molecules`. Both flags and every list are read across the molecule's family by `parent_molecule_chembl_id`, the parent its own record resolves to — a parent and its salt get the same flags and lists. `max_phase` and `first_approval` are the queried form's own record, since the family holds deuterated and radiolabelled analogs. A withdrawn drug keeps `max_phase` 4, so `withdrawn` and `warnings` say whether it is on a market. | `true` | `true` | `molecule_chembl_id` (from `chembl_search_molecules`, any case, or a standard InChIKey), `indication_phase_min?`, `sections?` (any of `mechanisms`, `indications`, `warnings`; omitted or empty reads all three), `include_family_forms?` (boolean, default `false`) | `{ molecule_chembl_id, parent_molecule_chembl_id, pref_name, max_phase, first_approval, withdrawn, black_box_warning, mechanisms[], mechanisms_status, mechanisms_total_count, mechanisms_failure, indications[], indications_status, indications_total_count, indications_rows_fetched, indications_failure, warnings[], warnings_status, warnings_total_count, warnings_failure, family_forms?, family_forms_status?, family_forms_total_count?, family_forms_failure? }` (the four `family_forms*` keys present only when `include_family_forms` is true; the forms come from the same family request, whose `only=` names the identity fields too, the parent first, then ascending ChEMBL ID, the queried form merged in by ID, status from the family read) — each mechanism and warning names the form it is recorded on, each indication is one (`mesh_id`, `efo_id`) pair at its highest phase with the forms it is recorded on, each at its own phase; each list carries its own `complete`\|`truncated`\|`failed` state + count (a list left out by `sections` is an empty array, `truncated` at the rows ChEMBL records for it, or `complete` at 0 when it records none), and a failed one says whether it timed out, so an empty array is never ambiguous; a family read that failed or was cut short is disclosed in the notice, and a flag it leaves unknown is `null`, never `false` |
+| `chembl_get_drug_info` | Pharmacology for a drug (molecule): mechanism(s) of action, molecular target(s), action type, max phase, first-approval year, withdrawal and boxed-warning status with ChEMBL's warning records, cited indications and mechanisms. `indication_phase_min` filters source rows before their family merge. `sections` selects which of the three lists are read; a list left out is counted with a one-row request instead (§ Design Decisions). `molecule_chembl_id` comes from `chembl_search_molecules`. Both flags and every list are read across the molecule's family by `parent_molecule_chembl_id`, the parent its own record resolves to — a parent and its salt get the same flags and lists. `max_phase` and `first_approval` are the queried form's own record, since the family holds deuterated and radiolabelled analogs. A withdrawn drug keeps `max_phase` 4, so `withdrawn` and `warnings` say whether it is on a market. | `true` | `true` | `molecule_chembl_id` (from `chembl_search_molecules`, any case, or a standard InChIKey), `indication_phase_min?`, `sections?` (any of `mechanisms`, `indications`, `warnings`; omitted or empty reads all three), `include_refs?` (default `true`), `include_family_forms?` (boolean, default `false`) | `{ molecule_chembl_id, parent_molecule_chembl_id, pref_name, max_phase, first_approval, withdrawn, black_box_warning, refs_omitted?, mechanisms[], mechanisms_status, mechanisms_total_count, mechanisms_failure, indications[], indications_status, indications_total_count, indications_rows_fetched, indications_failure, warnings[], warnings_status, warnings_total_count, warnings_failure, family_forms?, family_forms_status?, family_forms_total_count?, family_forms_failure? }` (the four `family_forms*` keys present only when `include_family_forms` is true; the forms come from the same family request, whose `only=` names the identity fields too, the parent first, then ascending ChEMBL ID, the queried form merged in by ID, status from the family read) — each mechanism and warning names the form it is recorded on, each indication is one (`mesh_id`, `efo_id`) pair at its highest phase with the forms it is recorded on, each at its own phase; each list carries its own `complete`\|`truncated`\|`failed` state + count (a list left out by `sections` is an empty array, `truncated` at the rows ChEMBL records for it, or `complete` at 0 when it records none), and a failed one says whether it timed out, so an empty array is never ambiguous; a family read that failed or was cut short is disclosed in the notice, and a flag it leaves unknown is `null`, never `false` |
 | `chembl_search_drugs` | Search curated mechanisms, indications or evidence pairs within a common parent family. A protein's mechanisms can sit on a complex or family that contains it, so `target_chembl_ids` searches several targets as one set. | `true` | `true` | `target_chembl_id?`, `target_chembl_ids?` (up to 1,000; the first 100 distinct, with `target_chembl_id`, are searched), `indication?`, `max_phase_min?`, `limit?`, `cursor?` | `matches[]`, optional `nextCursor`, optional `deferred_target_ids`, nullable `totalCount` |
+| `chembl_search_metabolism` | Match drug or substrate, product, enzyme or organism. Require at least one filter and combine all supplied filters. | `true` | `true` | `molecule_chembl_id?`, `include_alternate_forms?` (default false), `metabolite_chembl_id?`, `target_chembl_id?`, `enzyme_name?`, `organism?`, `limit?` (default 25, cap 100), `cursor?` | `{ pathways[], parent_chembl_id?, nextCursor?, totalCount, notice? }` in ascending `met_id` order |
+| `chembl_get_structural_alerts` | Read reported alerts for exact forms. | `true` | `true` | `molecule_chembl_ids` (1–1,000, singular alias `molecule_chembl_id`), `alert_set?` (case-insensitive exact name) | `{ results[{ molecule_chembl_id, alerts[{ alert_id, alert_name, set_name, smarts, priority }] }], alert_set?, not_found_ids[], deferred_ids[], notice? }` |
 | `chembl_get_assay` | Assay detail by assay ChEMBL ID, for one assay or a shortlist in one call — provenance behind bioactivity rows (type, format, target, organism, confidence, source document). `assay_chembl_ids` come from bioactivity rows' `assay_chembl_id` field; the singular `assay_chembl_id` is an input alias. | `true` | `true` | `assay_chembl_ids` (1–1,000 IDs from bioactivity rows, any case; the first 100 distinct are looked up) | `{ assays[], not_found_ids[], deferred_ids[] }` — each assay `{ assay_chembl_id, description, assay_type, assay_type_description, bao_label, target_chembl_id, organism, assay_cell_type, assay_tissue, assay_strain, confidence_score, confidence_description, document_chembl_id }` (every field but the ID nullable) — confidence_score is ChEMBL's 0–9 scale (9 = direct single protein target, 8 = homologous single protein, 7–4 = protein complexes or multiple proteins, 3–1 = a non-protein, subcellular, or non-molecular target, 0 = no target assigned yet, with `target_chembl_id` then a placeholder such as `Unchecked` or `ADMET`); `assays` come back in request order, an ID ChEMBL holds no assay for lands in `not_found_ids`, and IDs past the cap in `deferred_ids`, with a notice |
 | `chembl_get_documents` | Document detail by document ChEMBL ID, for one document or a shortlist in one call — the publication, patent, or deposited dataset behind a measurement or assay, so it can be cited. `document_chembl_ids` come from a bioactivity row's or assay record's `document_chembl_id`; the singular `document_chembl_id` is an input alias. | `true` | `true` | `document_chembl_ids` (1–1,000 IDs, any case; the first 100 distinct are looked up) | `{ documents[], not_found_ids[], deferred_ids[] }` — each document `{ document_chembl_id, doc_type, title, authors, journal, year, volume, issue, first_page, last_page, pubmed_id, doi, patent_id }` (every field but the ID nullable; `pubmed_id` a digit string; `doc_type` is `PUBLICATION`, `PATENT`, `DATASET`, or `BOOK`); the lists follow the batch contract of `chembl_get_assay` |
 | `chembl_dataframe_query` | Run read-only SQL `SELECT` over the bioactivity rows `chembl_get_bioactivities` staged on a canvas (rank, group, dedupe, aggregate across the **full** set). Every returned row is on both `structuredContent` and `content[]`, so the caller sizes the result in the SQL (projected columns, `LIMIT`); the canvas row limit is the only server-side ceiling (`truncated`), and `ORDER BY` a unique column with `LIMIT`/`OFFSET` written into the query pages past it. | `true` | `false` | `canvas_id`, `sql` | `{ rows[], row_count, truncated }` — `truncated` signals the SQL result was row-capped by the canvas (not the spill) |
 | `chembl_dataframe_describe` | List tables + columns staged on a canvas, so the agent can write correct SQL before calling `chembl_dataframe_query`. | `true` | `false` | `canvas_id` | `{ tables[] }` — name, kind (`table`\|`view`), row_count, columns (name + type) |
 | `chembl_dataframe_drop` | Drop a named staged table from a canvas (`instance.drop`). **Opt-in** behind `CHEMBL_DATAFRAME_DROP_ENABLED=true` (default off) and **conditionally registered** — absent from `tools/list` when the flag is off. Off by default because the canvas's sliding TTL already reclaims staged tables; the tool only matters when an agent wants to free a large table early within a long session. | `false` | `false` | `canvas_id`, `table_name` | `{ dropped }` — `true` if the table existed and was dropped, `false` if the live canvas holds no table by that name; an unknown or expired `canvas_id` fails as `canvas_not_found` |
 
-**10 tools** (9 always registered; `chembl_dataframe_drop` registers only when its env flag is on). The 7
-data tools (the 5 from `idea.md`'s sketch plus `chembl_get_documents` and `chembl_search_drugs`), plus the 3 standardized DataCanvas consumer tools the spill in
-`chembl_get_bioactivities` makes the home for — `idea.md` names `chembl_dataframe_query` explicitly
-(Design Notes), and the framework's DataCanvas contract requires a `dataframe_query` tool wherever a
-tool emits a `canvas_id` (a token with no query tool is dead output), with `dataframe_describe`
-required alongside it so the agent can discover staged table/column names and `dataframe_drop` the
-opt-in third (off by default; TTL handles cleanup). See **Design Decisions**.
+**12 tools** include nine ChEMBL reads and three DataCanvas tools. Eleven register by default.
+`chembl_dataframe_drop` requires explicit opt-in because the canvas already expires.
 
 ### Resources
 
@@ -58,8 +55,8 @@ chain guidance lives in `createApp()` `instructions` instead (see Config).
 
 `chembl-mcp-server` exposes [ChEMBL](https://www.ebi.ac.uk/chembl/) — EBI's manually-curated database
 of bioactive drug-like molecules — over MCP. ChEMBL's unique value is the **curated link between
-compounds, protein targets, and measured bioactivity** (IC50/Ki/EC50), plus drug mechanism-of-action
-and clinical-indication data. The upstream is one keyless REST provider at
+compounds, protein targets, and measured bioactivity** (IC50/Ki/EC50), plus mechanisms,
+indications, metabolism and structural alerts. The upstream is one keyless REST provider at
 `https://www.ebi.ac.uk/chembl/api/data/`; everything is keyed by **ChEMBL IDs** (`CHEMBL25` = aspirin,
 `CHEMBL203` = EGFR target) and resources are richly filterable with Django-style `field__op=` query
 params (e.g. `standard_type=IC50&pchembl_value__gte=6`).
@@ -94,9 +91,9 @@ them IC50), so it pairs an inline preview with a DataCanvas spill that the agent
 **Functional**
 
 - Find compounds by name, ChEMBL ID, InChIKey, or structure (exact / similarity / substructure).
-- Return bioactivity measurements bidirectionally — by molecule **or** by target — filterable by
-  standard type, potency (`pchembl_value`), assay type, organism, and assay variant (wild type or one
-  recorded mutant); ranked on `pchembl_value`. Each row carries its activity and data-validity
+- Read measurements by molecule, target, assay or document. Filter by standard type, potency,
+  assay type, organism, variant, duplicate flag, validity comment, relation and document year.
+  Rank on `pchembl_value`. Each row carries its activity and data-validity
   comments, its assay variant, and its source document for citation.
 - Resolve a protein (UniProt accession / gene symbol / name) to the ChEMBL target ID downstream tools need.
 - Return drug pharmacology: mechanism(s) of action, target(s), action type, max phase, first-approval,
@@ -104,7 +101,8 @@ them IC50), so it pairs an inline preview with a DataCanvas spill that the agent
 - Return assay provenance (type, format, target, organism, confidence) for assay ChEMBL IDs, one or a shortlist.
 - Resolve document ChEMBL IDs to the publication, patent, or dataset (title, authors, journal, year, PMID,
   DOI) behind a measurement or assay, one or a shortlist, so it can be cited.
-- Spill large bioactivity result sets to a DataCanvas table and expose read-only SQL over the full set.
+- Trace conversions by drug, substrate, metabolite, enzyme or organism. Check reported structural alerts for exact forms.
+- Stage large bioactivity views or explicitly named cohorts and expose read-only SQL over staged rows.
 
 **Non-functional / constraints**
 
@@ -165,7 +163,7 @@ load-bearing detail:
 | Target ChEMBL ID | `CHEMBL\d+` | a protein/complex/cell-line/organism target | `chembl_search_targets` rows (an ID given as its `query` reads that target); a bioactivity row's `target_chembl_id` |
 | Assay ChEMBL ID | `CHEMBL\d+` | an assay | a bioactivity row's `assay_chembl_id` (input to `chembl_get_assay`) |
 | Document ChEMBL ID | `CHEMBL\d+` | a publication, patent, deposited dataset, or book | a bioactivity row's or an assay record's `document_chembl_id` (input to `chembl_get_documents`) |
-| `canvas_id` | opaque 10-char | a DataCanvas holding a staged view | returned by `chembl_get_bioactivities` when the view spills (minting the canvas), and echoed back when a supplied one was re-staged |
+| `canvas_id` | opaque 10-char | a DataCanvas holding a staged view | returned by `chembl_get_bioactivities` on spill, a named first fit or a re-stage on a supplied canvas |
 
 Because the four ID classes share the `CHEMBL\d+` shape, the **field name** in every schema is the
 disambiguator (`molecule_chembl_id` vs `target_chembl_id` vs `assay_chembl_id` vs `document_chembl_id`), and each `.describe()`
@@ -271,11 +269,18 @@ interface DrugInfo {
   first_approval: number | null;         // this form's own approval year, never the family's earliest
   withdrawn: boolean | null;             // any form withdrawn in at least one country; null = unknown, never a guessed false
   black_box_warning: boolean | null;     // any form carries a boxed warning; null = unknown, never a guessed false
+  refs_omitted?: true;                  // only with include_refs: false
   mechanisms: Array<{
     molecule_chembl_id: string | null;   // the form the mechanism is recorded on
     target_chembl_id: string | null;
     mechanism_of_action: string | null;  // "Epidermal growth factor receptor erbB1 inhibitor"
     action_type: string | null;          // "INHIBITOR" | "AGONIST" | …
+    direct_interaction: boolean | null;
+    mechanism_comment: string | null;
+    selectivity_comment: string | null;
+    binding_site_comment: string | null;
+    variant_mutation: string | null;
+    variant_accession: string | null;
     refs: DrugReference[];
   }>;
   mechanisms_status: ListStatus;         // empty [] is authoritative only when 'complete'; 'truncated' with [] = left out by sections, or a full read whose total outran an empty page
@@ -367,11 +372,22 @@ contribute forms, phases, and citations. The molecule lookup costs one round tri
 lists start. A caller cancellation
 while the lists are in flight fails the call as the cancellation, never as two failed lists.
 
+**Mechanism detail and citations.** Read `variant_sequence` on the family mechanism request and keep
+mutation and accession independently. Omit the sequence itself. Preserve direct interaction as true,
+false or unknown and the three nullable comments. With `include_refs: false`, omit `mechanism_refs`,
+`indication_refs` and `warning_refs` upstream. Return empty `refs`, mark `refs_omitted: true`,
+add the retrieval hint and skip citation bullets. The default includes distinct reference triples
+across merged indication rows.
+
 **The three secondary lists carry their own retrieval state.** `mechanisms`, `indications`, and `warnings` are
 fetched independently of the molecule record, so an empty array has three possible causes an agent must
 be able to tell apart: ChEMBL records none (`complete`), the single-request page cap bounded the list
 (`truncated`: the family's `page_meta.total_count` exceeds the rows fetched), or the fetch failed
 (`failed`, count `null` — unknown, never `0`, the same fidelity rule the numeric coercion follows).
+A full list read requires an array and a safe integer total at least as large as the array. Only
+a nonempty page shorter than the request limit may supply its own count when `page_meta` is
+entirely absent. Count-only reads always require a valid total. An unusable page or count fails
+that section with a null count.
 `*_failure` says why a list failed: `timeout` when the request ran out of time (a sanitized `Timeout`:
 the attempt's own timeout, or the call's budget spent before, during, or between attempts), else
 `upstream_error` — so a list that ran out of time is never worded as ChEMBL rejecting it. A
@@ -452,7 +468,7 @@ raw `type`/`value`/`units`/`relation` (those are present for audit but are not n
 
 | Service | Responsibility | Key methods |
 |---|---|---|
-| `ChemblService` (`src/services/chembl/chembl-service.ts`) | The single upstream client. Wraps `https://www.ebi.ac.uk/chembl/api/data/`; builds Django-style filtered URLs, fetches `.json`, walks a bioactivity view by offset, asking every activity page (inline, cursor, and spill alike) for only the 27 raw fields the per-measurement output reads (`only=`, from one field list the raw type and the normalizer are checked against — ChEMBL drops an unknown name with HTTP 200, so a missing one would read as a silent `null`; a page is about half the bytes of the 47-field default; the count request is the one activity request that selects `activity_id` alone, `only=activity_id`), **coerces string numerics → number/null at the boundary**, flattens nested structures (`molecule_structures`, `molecule_properties`, `target_components`) into the flat domain types above. Each method wraps its full fetch+parse in `withRetry` under one call deadline (`CallDeadline`), started at entry or passed in by a caller chaining methods; one `createPacer({ maxConcurrent })` per service caps the spill-page requests in flight across all calls. | `searchMolecules(opts)`, `structureSearch(opts)`, `countActivities(opts, deadline?, signal?)`, `streamActivities(opts, …)` (the sequential inline page walk) and `spillActivities(opts, walk)` (the concurrent, offset-ordered spill walk for spillover), each taking an optional cancel `signal` (`walk.signal` on the spill), `searchTargets(opts)`, `getMolecule(id)`, `getMechanisms(parentId)`, `getIndications(parentId)`, `getWarnings(parentId)`, `getDrugInfo(molId)`, `getMolecules(ids)`, `getAssays(ids)`, `getDocuments(ids)` — the last three share one batch lookup: the first 100 distinct IDs in one `<entity>.json?<entity>_chembl_id__in=…&limit=<count>` request (ChEMBL's default page is 20 rows; each names `only=` its entity's top-level fields, a molecule's seven in `MOLECULE_FIELDS`: `max_phase`, `molecule_chembl_id`, `molecule_hierarchy`, `molecule_properties`, `molecule_structures`, `molecule_type`, `pref_name`, with no similarity, flags, or approval year), records returned in request order, the IDs it dropped from a 200 as `notFoundIds`, the rest as `deferredIds`. Every list and search request routes its failure through `listRouteFailure`: those routes answer no match with an empty 200, so a 404 is the route itself gone and surfaces as `upstream_unavailable`, never `not_found`, and a tool that reads only such routes declares no `not_found` error. By-resource lookups (`/molecule/{id}`, `/target/{id}`) keep `not_found` for a real miss |
+| `ChemblService` (`src/services/chembl/chembl-service.ts`) | The single upstream client. Wraps `https://www.ebi.ac.uk/chembl/api/data/`; builds Django-style filtered URLs, fetches `.json`, walks a bioactivity view by offset, asking every activity page (inline, cursor, and spill alike) for only the 27 raw fields the per-measurement output reads (`only=`, from one field list the raw type and the normalizer are checked against — ChEMBL drops an unknown name with HTTP 200, so a missing one would read as a silent `null`; a page is about half the bytes of the 47-field default; the count request is the one activity request that selects `activity_id` alone, `only=activity_id`), **coerces string numerics → number/null at the boundary**, flattens nested structures (`molecule_structures`, `molecule_properties`, `target_components`) into the flat domain types above. Each method wraps its full fetch+parse in `withRetry` under one call deadline (`CallDeadline`), started at entry or passed in by a caller chaining methods; one `createPacer({ maxConcurrent })` per service caps the spill-page requests in flight across all calls. | `searchMolecules(opts)`, `structureSearch(opts)`, `countActivities(opts, deadline?, signal?)`, `streamActivities(opts, …)` (the sequential inline page walk) and `spillActivities(opts, walk)` (the concurrent, offset-ordered spill walk for spillover), each taking an optional cancel `signal` (`walk.signal` on the spill), `searchTargets(opts)`, `getMolecule(id)`, `getMechanisms(parentId)`, `getIndications(parentId)`, `getWarnings(parentId)`, `getDrugInfo(molId)`, `searchMetabolism(opts)`, `getStructuralAlerts(opts)`, `getMolecules(ids)`, `getAssays(ids)`, `getDocuments(ids)` — the last three share one batch lookup: the first 100 distinct IDs in one `<entity>.json?<entity>_chembl_id__in=…&limit=<count>` request (ChEMBL's default page is 20 rows; each names `only=` its entity's top-level fields, a molecule's seven in `MOLECULE_FIELDS`: `max_phase`, `molecule_chembl_id`, `molecule_hierarchy`, `molecule_properties`, `molecule_structures`, `molecule_type`, `pref_name`, with no similarity, flags, or approval year), records returned in request order, the IDs it dropped from a 200 as `notFoundIds`, the rest as `deferredIds`. Every list and search request routes its failure through `listRouteFailure`: those routes answer no match with an empty 200, so a 404 is the route itself gone and surfaces as `upstream_unavailable`, never `not_found`, and a tool that reads only such routes declares no `not_found` error. By-resource lookups (`/molecule/{id}`, `/target/{id}`) keep `not_found` for a real miss |
 | `canvas-accessor` (`src/services/canvas-accessor.ts`) | Module-level holder for the optional `DataCanvas` wired in `createApp({ setup })`. `getCanvas()` returns `undefined` when canvas is disabled. | `setCanvas(core.canvas)`, `getCanvas()` |
 
 `chembl_get_bioactivities` uses `spillover({ canvas, source: chembl.spillActivities(...), previewChars, tableName: <the call's table, or its staging table>, schema: ACTIVITY_CANVAS_SCHEMA, caps: { maxRows: CHEMBL_MAX_SPILL_ROWS }, signal })`
@@ -470,24 +486,26 @@ the budget cannot hold counts as expiry too: it fails while the deadline still h
 `upstream_timeout` carries `retry_deadline_exceeded` on `cause`. No page starts unless more of the
 budget is left than the latest page to land took, timed by the request that answered it (queueing
 included, failed attempts and their backoff not): once the budget would not hold another page, the walk ends after the
-pages in flight and the prefix stages the same way, before the deadline expires. `spillover()` never closes a source it stops reading early, so the
-handler closes the walk afterwards, releasing pages still in flight. `previewChars` is a character budget on the drain buffer, not a row cap, so the
+pages in flight and the prefix stages the same way, before the deadline expires. `spillover()` closes
+its source on early return and failure, releasing pages still in flight. `previewChars` is a character budget on the drain buffer, so the
 handler keeps the walk's first `limit` rows as they pass to `spillover()` and returns those, a full
 `limit` on a spill however few rows the buffer held (see *Output Design Notes*). Without a
-`canvas_id`, `spillover()` receives a stand-in instance that mints the canvas on its first
-`registerTable` — which `spillover()` makes only on a spill — so a call whose view fits inline never
-holds a tenant canvas slot, and a spill whose registration fails releases the canvas it minted before
-the error propagates (the stand-in goes once the framework acquires lazily, cyanheads/mcp-ts-core#501).
+`canvas_id`, `spillover()` calls a canvas factory only after the view overflows the preview.
+A first fit with a nonblank `table_name` acquires a canvas after the count and walk succeed.
+Register all bounded rows under the declared schema, including an empty table on zero matches.
+A failed registration releases the new canvas before the error propagates. If the tenant cap
+prevents acquisition, the tool preserves the retryable refusal with its counts instead of
+returning a partial preview.
 A supplied `canvas_id` is acquired up front and re-staged on every non-cursor call. A spill goes
 through `spillover()` under a per-call staging table (`_staging_<12 hex>`, derived from nothing the
-caller chose, so any valid 63-character `table_name` fits), since
-registering under the call's own name drops its earlier table before the first row lands: once the
-spill succeeds (a deadline-cut prefix included), the handler drops the call's table, copies the
+caller chose, so any valid 63-character `table_name` fits). The walk runs outside the table's
+write queue. Once the spill succeeds (a deadline-cut prefix included), the handler takes its
+turn, drops the call's table, copies the
 staging table in with `query('SELECT * FROM <staging>', { registerAs, preview: 0 })`, and drops the
 staging table. `registerAs` refuses a name that exists (`register_as_clash`) rather than replacing
 it, so the swap is drop-then-copy; it takes no signal, so a cancellation cannot land inside it, and
 one already observed when it would begin drops the staging table and leaves the earlier table. A
-spill that fails or is cancelled leaves only its staging table to `spillover()`'s cleanup. An inline
+failed registration rolls back its staging table. An inline
 fit (zero rows included) is registered under the call's name with the declared schema, capped at
 `CHEMBL_MAX_SPILL_ROWS`; one whose call was cancelled by the time it would write leaves the earlier
 table. Every write onto a supplied canvas's table of that name, swap or re-stage, waits for the one before it,
@@ -519,6 +537,27 @@ deadline, without retries. If a secondary upstream read fails and the preferred-
 the response can disclose a preferred-only count and continue in that mode. Omit the cursor to
 retry the merged search. An error during an established merged walk fails the page so its ordering
 and total do not silently change.
+
+**Metabolism.** `metabolism.ts` reads `/metabolism` by exact product and target, case-insensitive
+enzyme substring and case-insensitive whole organism. A molecule adds ordered drug and substrate
+reads plus an intersection count. Merge by `met_id`, consuming ties together. Sum both totals
+minus their intersection. The cursor binds normalized filters, consumed offsets and last ID while
+allowing a new limit. Keep drug, substrate and product IDs, substrate and product names, enzyme
+and target, organism, conversion, comment, pathway ID and key, and every citation in `refs`.
+Several records can share a `pathway_id`.
+
+ChEMBL ignores the parent filter on this route. For `include_alternate_forms`, enumerate the
+resolved parent’s forms, including parent and input ID, for both role filters. If the input molecule
+is unknown, search its exact ID with a notice. A failed family read fails the call.
+
+**Structural alerts.** `structural-alerts.ts` verifies the first 100 distinct IDs against `/molecule`
+before walking `/compound_structural_alert` by ascending `cpd_str_alert_id`. Filter on
+`alert__alert_set__set_name__iexact` when requested. Read set name and priority from `alert.alert_set`.
+Keep known forms in request order even with zero matching assignments. An empty list establishes
+neither screening coverage nor safety. Separate missing IDs from deferred ones.
+
+Both tools share `record-pages.ts`. Require complete pages with valid totals and matching offsets
+when supplied. Incomplete reads fail as `upstream_unavailable` under the call’s single deadline.
 
 No `MirrorService` and no second upstream — ChEMBL is the only source, so there is no multi-source
 fan-out or fallback chain.
@@ -628,7 +667,17 @@ say whether a phase-4 drug is still on a market. Distinct from
   `get_target_activities`.** The molecule↔target bridge is symmetric and shares all filters; an
   at-least-one input gate accepts molecule, target, assay and document IDs in any combination.
   The handler returns `missing_filter` for an empty scope. ChEMBL ANDs every supplied predicate in count, spill and cursor queries.
-- **Input normalization at the schema edge** (`src/mcp-server/input-normalization.ts`; `normalizeSearchText` in `src/services/chembl/search-text.ts` folds pasted Unicode dashes, curly quotes, and space separators to ASCII in title-search text; for targets, `query` is folded in the handler after the ChEMBL-ID routing, since the cursor holds no query text). ChEMBL's
+  `activityFilterParams` applies the same predicates to the spelling check and both views.
+  `exclude_duplicates: true` requires `potential_duplicate=0`, excluding null flags too.
+  `data_validity` maps `with_comment` / `without_comment` to `data_validity_comment__isnull`
+  false / true. A comment can mean `Manually validated`. Match trimmed `standard_relation`
+  exactly after mapping `≤` / `≥` to `<=` / `>=`. Apply inclusive `document_year_min` and
+  `document_year_max` (1900–2100) and echo normalized filters in `appliedFilters` and its trailer.
+- **Input normalization.** `normalizeSearchText` folds Unicode dashes, curly quotes and space separators
+  in disease titles, target text queries, gene symbols, organisms, target types, enzyme names and
+  activity variants. Fold before wild-type recognition and mutation separator cleanup. IDs, accessions,
+  SMILES, cursors and `standard_type` skip this fold. See `src/services/chembl/search-text.ts` and
+  `src/mcp-server/input-normalization.ts`. ChEMBL's
   by-resource lookups (`/molecule/chembl941`) match a ChEMBL ID in any case, but every list filter
   matches exactly, so a lowercase ID or code would return an empty success. Each input schema
   parses a value to the form ChEMBL records before the handler sees it: ChEMBL IDs trimmed and
@@ -647,8 +696,7 @@ say whether a phase-4 drug is still on a market. Distinct from
   bioactivities) is served at the cap with a notice, up to a schema ceiling of 10,000.
   A lowercase ChEMBL ID stays on the molecule name-search path, with or without `max_phase_min`. A
   canonical ChEMBL ID and a standard InChIKey in any case take the exact lookup path, with or without
-  `max_phase_min`. The `gene_symbol`,
-  `organism`, and `variant` filters, which already match case-insensitively.
+  `max_phase_min`. Gene symbols, organisms and variants match case-insensitively.
 - **Molecule references stay open where the molecule record resolves them.** `chembl_get_drug_info`'s
   `molecule_chembl_id`, and `chembl_get_bioactivities`'s under `include_alternate_forms`, go to
   `/molecule/{ref}`, which answers a ChEMBL ID in any case, an uppercase InChIKey, and a SMILES
@@ -668,7 +716,8 @@ say whether a phase-4 drug is still on a market. Distinct from
   Drop is **off by default** (`CHEMBL_DATAFRAME_DROP_ENABLED=false`) and **conditionally registered** —
   absent from `tools/list` when off — because the canvas already self-cleans: no staged table is
   registered with a TTL of its own, so each lives exactly as long as its canvas, which expires on its
-  sliding TTL (`CANVAS_TTL_MS`, 24 h) or its absolute cap (`CANVAS_ABSOLUTE_CAP_MS`, 7 days). An
+  sliding TTL (`CANVAS_TTL_MS`, 24 h) or its absolute cap (`CANVAS_ABSOLUTE_CAP_MS`, 7 days).
+  On unauthenticated HTTP a full pool can reclaim the least recently used canvas after 10 idle minutes. An
   explicit drop only earns its place when an agent wants to reclaim a large table early inside a long
   session. `idea.md` already names `chembl_dataframe_query` (Design Notes). These
   three are the only canvas additions beyond the 5-tool sketch (`chembl_get_documents` is the sixth data tool), and the drop tool keeps the `canvas_id` +
@@ -702,7 +751,7 @@ so a tool or resource that reads one keeps `not_found`. A list or search route a
 empty 200, so a 404 from one means the route itself is gone: it surfaces as `upstream_unavailable`
 (`listRouteFailure`), never `not_found`, whose recovery would send the caller back to the same search, and
 the tools that only read such routes declare no `not_found`. A miss on those is a result: an ID in
-`not_found_ids` (`chembl_get_assay`, `chembl_get_documents`) or an empty page (the search tools). The
+`not_found_ids` (`chembl_get_assay`, `chembl_get_documents`, `chembl_search_molecules` by ID list, `chembl_get_structural_alerts`) or an empty page (the search tools). The
 same holds for the `/activity` count, inline and cursor pages, and spill pages, so
 `chembl_get_bioactivities` keeps `not_found` only for the `/molecule/{id}` lookup that
 `include_alternate_forms` makes. A list read that degrades instead of failing (`chembl_get_drug_info`'s
@@ -722,7 +771,10 @@ domain failure:
 | `chembl_get_bioactivities` | `not_a_chembl_id` | `InvalidParams` | `molecule_chembl_id` is not a ChEMBL ID and `include_alternate_forms` is off, so the exact filter could match no measurement. | Find the compound with `chembl_search_molecules` and pass the `molecule_chembl_id` it returns. |
 | `chembl_get_bioactivities` | `alternate_forms_without_molecule` | `InvalidParams` | `include_alternate_forms` set without `molecule_chembl_id`, so there was no molecule whose family to read. | Supply `molecule_chembl_id` (from `chembl_search_molecules`) alongside `include_alternate_forms`, or drop the flag to query the target alone. |
 | `chembl_get_bioactivities` | `contradictory_potency_filter` | `InvalidParams` | `pchembl_value_min` supplied alongside `potency_view: 'null_potency'`, whose rows have no `pchembl_value` to compare against. | Drop `pchembl_value_min` to browse the null-potency measurements, or leave `potency_view` at `potency_ranked` to apply the floor. |
-| `chembl_get_bioactivities` | `canvas_capacity_exhausted` | `RateLimited` (retryable) | The view spilled with no `canvas_id` supplied, and the tenant already holds `CANVAS_MAX_CANVASES_PER_TENANT` canvases, so none could be minted. `data` carries `cap` and `activeCount`. | Pass a `canvas_id` from an earlier `chembl_get_bioactivities` response to stage on that canvas (replacing its table for the same `potency_view`, or the one `table_name` names), narrow the filters until the view fits inline (an inline fit needs no canvas), or retry once idle canvases expire. |
+| `chembl_get_bioactivities` | `invalid_year_range` | `InvalidParams` | Minimum year exceeds maximum, checked before family resolution. | Use equal or ascending years or omit one bound. |
+| `chembl_search_metabolism` | `missing_filter` | `InvalidParams` | No search filter supplied. | Supply a molecule, product, target, enzyme name or organism. |
+| `chembl_search_metabolism` | `invalid_cursor` | `InvalidParams` | Invalid position or mismatched search. | Repeat the original filters or start over. |
+| `chembl_get_bioactivities` | `canvas_capacity_exhausted` | `RateLimited` (retryable) | A spill or explicit name needs a fresh canvas at the tenant cap. `data` carries `cap` and `activeCount`. | Reuse a canvas, omit the name and narrow to an inline fit, or wait for expiry. |
 | `chembl_get_bioactivities` | `identifier_shape` | `ValidationError` | `table_name`, trimmed and lowercased, is not 1–63 letters, digits, or underscores starting with a letter or underscore. Raised before any upstream request, and never on a `cursor` call. | Pass a name such as `jak1_ic50`, or omit it. |
 | `chembl_get_bioactivities` | `identifier_reserved` | `ValidationError` | `table_name` is a reserved SQL keyword. Raised before any upstream request, and never on a `cursor` call. | Prefix it (`jak1_select`) or omit it. |
 | `chembl_search_molecules` | `missing_input` | `InvalidParams` | None of `query`, `structure`, or `molecule_chembl_ids` supplied, or the `search_type` lacks the one it needs (`query` for `name`, `structure` for a structure mode). | Supply `query` for name/ID/InChIKey search, `structure` (SMILES) with an appropriate `search_type` for structure search, or `molecule_chembl_ids` to read known molecule IDs. |
@@ -744,20 +796,14 @@ redeclares the reason.
 Canvas failures — an unknown or expired `canvas_id`, a missing table, invalid SQL, a rejected table
 name — are raised by the DataCanvas primitive with a structured `data.reason` (`canvas_not_found`,
 `missing_table`, `invalid_sql`, `non_select_statement`, `identifier_shape`, …) and usually a recovery
-hint set at the throw site. They bubble unchanged unless that hint is advice the calling tool cannot
-follow. A throw-site hint outranks a declared contract entry, so declaring the reason alone changes
-nothing: a tool that needs its own recovery declares the reason in `errors[]` and re-raises the failure
-through `ctx.fail(reason, …, { cause })`, keeping the framework's code and reason and carrying the
-original on `cause`. `chembl_dataframe_drop` re-raises `canvas_not_found` (the framework's re-stage hint
-would have the caller stage data only to remove it) and `identifier_reserved` (its naming advice is for
-creating a table, not finding one). `chembl_get_bioactivities` checks its own `table_name` with the canvas's
+hint set at the throw site. A tool's declared recovery overrides a framework default, while
+a failure-specific hint still wins. `chembl_dataframe_drop` re-raises `canvas_not_found` and
+`identifier_reserved` with messages specific to dropping a table and keeps the original on
+`cause`. `chembl_get_bioactivities` checks its own `table_name` with the canvas's
 `assertValidIdentifier` before any upstream request and raises `identifier_shape` / `identifier_reserved`
 under its own contract, since the framework's error carries the offending value, which a caller can make
-80,000 characters long. It re-raises `canvas_capacity_exhausted` at
-its canvas mint: the framework's hint offers only reusing a held `canvas_id` or waiting for idle canvases
-to expire, so the tool's own recovery adds the levers it has — narrow the filters until the view fits
-inline (an inline fit needs no canvas), or stage on a held `canvas_id` at the cost of its table of the
-same name.
+80,000 characters long. Its `canvas_capacity_exhausted` hint explains how to avoid acquiring a
+slot for a small view by leaving `table_name` unset.
 `chembl_dataframe_describe` and `chembl_dataframe_query` keep the framework's hints, which fit them.
 
 ## Output Design Notes
@@ -770,7 +816,7 @@ same name.
   selects `activity_id` alone and runs beside page 0, not before it: the walk's first row is held until
   it answers; a zero count cancels page 0; a failed count fails the call and cancels the walk; a failed
   page 0 cancels the count. With `pchembl_value_min` no count is sent: a floor excludes every null
-  `pchembl_value`, so `totalCount` is the view's `page_meta.total_count`. The
+  `pchembl_value`, so `totalCount` is the view's `page_meta.total_count`. Missing or invalid totals on count or activity page reads fail as `upstream_unavailable`. The
   preview/canvas holds only the selected `potency_view`, echoed back on the output so the agent knows
   which half it has and can re-call for the other. `canvasDisabled` is `true` when
   the server runs with `CANVAS_PROVIDER_TYPE=none` (so no spill is possible and the inline rows are one
@@ -784,15 +830,12 @@ same name.
   not an option: the budget is what decides fit-vs-spill and feeds the overflow sentinel. The handler
   therefore returns the walk's first `limit` rows on both canvas branches, kept as they pass to
   `spillover()` rather than read back from its buffer (which can hold fewer than `limit` wide rows),
-  and the canvas-disabled drain breaks at `limit`. What differs is where the remainder lives — on a spill it is on the staged table (SQL it via
-  `chembl_dataframe_query`); whenever nothing is staged — the canvas off, or the view fit inline on a
-  canvas with no `canvas_id` — `nextCursor` reaches the rest a page at a time, and the notice names
-  which rows of the view the page holds; with a `canvas_id` supplied, the whole fit view is re-staged
-  on that canvas, so the rest are on its table and the notice says so.
-- **A canvas is minted only when a view spills, and a supplied one reflects the latest successful call.**
-  Without a `canvas_id`, an inline fit, a zero match, an upstream failure, or a cancellation leaves the
-  tenant's canvas count unchanged — no acquire, no extra request on the fit path — and a spill whose
-  registration fails releases the canvas it minted, rethrowing the original error. With a `canvas_id`,
+  and the canvas-disabled drain breaks at `limit`. SQL reaches the rest of a staged view.
+  When nothing stages, follow `nextCursor`.
+- **Stage on spill or explicit request.** With neither identifier, an inline fit or zero match
+  consumes no canvas slot. An explicit `table_name` stages even an empty first view after the
+  upstream reads succeed. A failed or cancelled registration releases only a newly minted canvas.
+  With a supplied `canvas_id`,
   every non-cursor call re-stages the call's table (its `table_name`, else the selected view's default): an inline fit returns `spilled: false`
   alongside the `canvas_id`, `table_name`, and `staged_row_count` it wrote, and a zero match leaves an
   empty table with the declared schema, so neither `chembl_dataframe_describe` nor a `UNION ALL` of the
@@ -804,8 +847,7 @@ same name.
   it) plus pages of `min(limit, CHEMBL_MAX_PAGE_SIZE)` rows from the decoded offset, on the
   view's total order. With the canvas on, a supplied `cursor` takes that same path — no canvas is
   acquired, a supplied `canvas_id` is left as it was, and the notice says the page was not staged. A
-  canvas-on first page that stages — a spill, or a re-stage on a supplied `canvas_id` — mints no
-  cursor; one that fits inline with no `canvas_id` stages nothing, so it mints `nextCursor` at the
+  staged first page never returns a cursor. A fit without either identifier returns `nextCursor` at the
   offset its page ends at whenever rows remain, including a fit the time budget or the row cap cut
   short, and the next page takes the cursor path. `nextCursor` comes from the view's own
   `page_meta.total_count`; it is omitted on the last page and on an empty one, and a cursor past the end
@@ -818,7 +860,7 @@ same name.
   not the complete view, and aggregates over it as a sample. A walk that ends on a short page below the
   cap, before that total, names neither and reports `truncated: false`. All three are rendered by `format()` as well as carried in `structuredContent`; a cap
   without that disclosure is the same "capped rows read as complete" trap the canvas-disabled preview
-  already avoids. An inline fit the deadline cut short with no `canvas_id` stages nothing, so it reports no truncation, but
+  already avoids. An inline fit the deadline cut short without either identifier stages nothing, so it reports no truncation, but
   its notice names the time budget, and `nextCursor` continues the view from the end of its page.
 - **`chembl_dataframe_query` renders every row it returns; the caller's SQL sizes the result.**
   `structuredContent.rows` and the `content[]` table carry the same rows in the same order. The only
@@ -829,8 +871,13 @@ same name.
   in place of any `LIMIT` it has: offsets reach rows past the canvas row cap, so no tool-level
   pagination parameter is needed. No description or note tells the caller to append a `LIMIT`, which
   DuckDB rejects after one already present.
-- **Capped lists disclose truncation.** Every search tool takes a `limit` and returns an array → use
-  `ctx.enrich.truncated({ shown, cap, guidance })` + `ctx.enrich.total(totalCount)` (from ChEMBL `page_meta.total_count`)
+  The gate refuses `json_serialize_plan()` and `json_execute_serialized_sql()`. The table macros
+  `histogram()` and `histogram_values()` accept plain identifiers or literal table names such as
+  `'bioactivities'` or `'main.bioactivities'`. Use `memory.main.bioactivities` unquoted for a
+  catalog-qualified source. Computed names and quoted three-part strings are refused.
+  The one-column `histogram` aggregate is unaffected.
+- **Capped lists disclose truncation.** Molecule and target searches use
+  `ctx.enrich.truncated({ shown, cap, guidance })` + `ctx.enrich.total(totalCount)`
   so the agent never treats a capped page as complete. The framework's default guidance ("Raise the cap or
   narrow with filters.") dead-ends at the maximum `limit` and omits `nextCursor`, so `chembl_search_molecules`
   and `chembl_search_targets` always pass guidance beginning with the clause(s) that apply (clamp, ignored
@@ -844,7 +891,7 @@ same name.
   (`C[C@H](N)…`).
   So every upstream string a `format()` prints passes through the escape in
   `src/mcp-server/markdown-text.ts`, and a CommonMark parse of the line reads back the field exactly:
-  - **Structures** (`canonical_smiles`, `standard_inchi_key` on `chembl_search_molecules`) render as
+  - **Structures** (`canonical_smiles`, `standard_inchi_key` on `chembl_search_molecules`, `smarts` on `chembl_get_structural_alerts`) render as
     code spans from the framework's `markdown().inlineCode()`, which sizes the fence to the value; a
     null one renders `—`.
   - **Everything else** — names, descriptions, comments, types, organisms, units, IDs, and
@@ -863,8 +910,8 @@ same name.
     notice, then keeps a `*`, `_`, or backtick as written when the notice holds only one run of it,
     since a single run pairs with nothing: the `COUNT(*)` of a SQL example and a canvas ID that begins
     with `_` paste from `content[]` as they stand.
-  - Server-built values (counts, phases, years, `canvas_id`, `table_name`, cursors, enum states) are
-    not escaped in `format()`.
+  - Escape SQL headers like cells, including pipes next to backslashes and embedded line breaks.
+    Render described table names, column names and types literally. Keep bold around table names.
   - `structuredContent` is untouched: the escape runs in `format()` and the enrichment trailer only.
 - **Never fabricate.** `format()` and normalization preserve `null` potency/units; a missing
   `standard_value` renders as "—"/"not reported", never `0`.
@@ -886,10 +933,10 @@ same name.
   alongside the filtered page, and a structure that reaches the ceiling flags the filtered total
   `totalCountCapped` with a notice that qualifying compounds past those hits are missed. `/similarity`, the exact lookups,
   and `chembl_search_targets`' filtered `/target` list report exact counts when ChEMBL supplies them (`/target` pages past 15,000). When a secondary target-synonym read fails on a new walk, the notice limits the reported total to preferred-name matches. When the preferred-name response itself lacks a count, the notice identifies `totalCount` as the number shown and warns that more matches may exist.
-- **Batch lookup covers molecules, assays, and documents only.** `chembl_search_molecules` (with
+- **Batch lookups cap distinct IDs.** `chembl_search_molecules` (with
   `molecule_chembl_ids`), `chembl_get_assay`, and `chembl_get_documents` look up to 100 distinct IDs per
   call through one `__in` list request, since EBI's front end refuses a request line over 4,094 bytes; IDs
-  past the cap come back in `deferred_ids`. Target records (`getTarget`) and the molecule resource
+  past the cap come back in `deferred_ids`. `chembl_get_structural_alerts` applies the same ID cap before walking assignments. Target records (`getTarget`) and the molecule resource
   (`getMolecule`) are one call each — their resources take one ID.
 - **Activity sets are huge.** A popular target carries 10⁴–10⁵ measurements; with the canvas off
   (`CANVAS_PROVIDER_TYPE=none`, as in the `.mcpb` bundle) the flagship returns them a page at a time (at
@@ -948,10 +995,7 @@ same name.
 
 **Ships in v1**
 
-- 10 tools: `chembl_search_molecules`, `chembl_get_bioactivities`, `chembl_search_targets`,
-  `chembl_get_drug_info`, `chembl_search_drugs`, `chembl_get_assay`, `chembl_get_documents`, `chembl_dataframe_query`,
-  `chembl_dataframe_describe`, and `chembl_dataframe_drop` (opt-in, `CHEMBL_DATAFRAME_DROP_ENABLED`-gated, conditionally registered —
-  the standardized 3-tool DataCanvas surface; drop is off by default since TTL handles cleanup).
+- Nine ChEMBL tools, two read-only DataCanvas tools and opt-in `chembl_dataframe_drop` (see MCP Surface).
 - `ChemblService` (single upstream client) + canvas-accessor; DataCanvas spill on the flagship.
 - `chembl://molecule/{chemblId}` + `chembl://target/{chemblId}` resources.
 - String→number/null numeric coercion; structure search (exact/similarity/substructure) under one tool;
@@ -980,7 +1024,7 @@ same name.
 | ID and code inputs normalized in the schema, with patterns that spell out every variant | ChEMBL's list filters match exactly, so a lowercase ID or code returned an empty success; a pattern stating only the canonical form would have a JSON-Schema-validating client refuse the variants the server maps, since `pattern` takes no flags. |
 | `standard_type` stays exact; a zero-row result gets one best-effort case-variant lookup | ChEMBL holds distinct types that differ only by case, so `__iexact` would change answers that are correct as sent. The lookup is one `limit: 1` request with no retry on a 5 s budget of its own, capped by the call's deadline, and its failure leaves the plain notice. The lookup runs after the walk ends, once `totalCount` is known (the count's zero, or under `pchembl_value_min` the view total from page 0), so the zero-row answer is already in hand when it starts and the short budget only bounds how long a hung lookup can hold it back; on the call's full deadline, the 30 s per-attempt timeout would. |
 | Over-cap `limit` clamps with a notice instead of rejecting | A read with one obvious reading; a rejection only costs the caller a round trip. The 10,000 schema ceiling still bounds absurd input. |
-| Drug info and family-read molecule inputs carry no ID pattern | `/molecule/{ref}` resolves an InChIKey and a SMILES as well as a ChEMBL ID, so a pattern would refuse calls that answer correctly today. |
+| Drug info and bioactivity family-read molecule inputs carry no ID pattern | `/molecule/{ref}` resolves an InChIKey and a SMILES as well as a ChEMBL ID, so a pattern would refuse calls that answer correctly today. |
 | Cross-field input gates enforced in handler, not Zod | Zod can't cleanly express a requirement spanning two `.optional()` fields. Runtime check with `ctx.fail('missing_filter'/'missing_input', …)` keeps the schema simple for form clients and produces a typed, recoverable error for agents. |
 | Raw upstream fields named `type`/`value`/`units`/`relation` in `Activity` | Carried alongside `standard_*` for auditability and staged to the canvas with the rest of the row (the full `Activity` spills); analytical queries should still rank on the normalized `standard_*` / `pchembl_value` columns, not the raw ones. |
 | `bioactivities` canvas table column list is explicit | Agents writing SQL against the canvas need the exact column names; prose-only was a gap that would cause repeated `invalid_sql` errors. |
@@ -1005,8 +1049,8 @@ same name.
 | No auth / no scopes | Public keyless data over stdio — scopes would be empty ceremony. |
 | `chembl_dataframe_query` renders every row it returns on `content[]`; the result's size is the caller's SQL `LIMIT`, and the canvas row cap is the only server-side ceiling | A render budget cut `content[]` below `structuredContent.rows`, so content-only clients lost rows the caller had already bounded in SQL, and the hint to append a `LIMIT` fails on DuckDB when the query already ends in one. |
 | `chembl_dataframe_query` takes no pagination parameter — paging a truncated result is `ORDER BY` a unique column with `LIMIT`/`OFFSET` written into the query | Offsets already reach rows beyond the canvas row cap (verified: `LIMIT 2000 OFFSET 10000` against a 19,378-row staged table returns exactly those 2,000). A second, tool-level knob would duplicate a mechanism the caller's own SQL already has. |
-| `chembl_get_bioactivities` pages its inline rows with an offset cursor, and a cursor page never stages | With the canvas off, `limit` (max 1,000) was the only bound and nothing reached the rows past it: `totalCount` disclosed the gap but retrieval stopped there. The cursor's resume offset is the only field read back (`encodeCursor`/`decodeCursor`, the search tools' pattern; the minting `limit` rides along unread), redeemed with the filters and `potency_view` that minted it, and each page walks the view's tie-broken total order, so following `nextCursor` returns every `activity_id` once. A cursor page stays inline even with the canvas on: staging it would replace the call's table with one page of rows, while the first, cursor-less call already stages the whole view for SQL. A canvas-on first page that fits inline with no `canvas_id` stages nothing either, so it mints a cursor the same way: a larger `limit` cannot reach rows past a 1,000-row page. |
-| `chembl_get_bioactivities` mints a canvas only on a spill, and re-stages a supplied `canvas_id` on every non-cursor call | Acquiring before fit-or-spill was known held a tenant canvas slot for the 24 h TTL on every inline fit, zero match, failure, and cancellation; under `MCP_AUTH_MODE=none` all callers share one tenant, so small queries exhausted `CANVAS_MAX_CANVASES_PER_TENANT`. Staging only on a spill left a supplied canvas holding the previous query's rows whenever the next one fit inline, which `chembl_dataframe_describe` and SQL then served as current. Re-staging an inline fit costs one in-memory `registerTable` (a 0.6–1.5 ms median for 0–68 rows on DuckDB) and no upstream request. |
+| `chembl_get_bioactivities` pages its inline rows with an offset cursor, and a cursor page never stages | With the canvas off, `limit` (max 1,000) was the only bound and nothing reached the rows past it: `totalCount` disclosed the gap but retrieval stopped there. The cursor's resume offset is the only field read back (`encodeCursor`/`decodeCursor`, the search tools' pattern; the minting `limit` rides along unread), redeemed with the filters and `potency_view` that minted it, and each page walks the view's tie-broken total order, so following `nextCursor` returns every `activity_id` once. A cursor page stays inline even with the canvas on: staging it would replace the call's table with one page of rows, while the first, cursor-less call already stages the whole view for SQL. A canvas-on first page that fits inline with neither identifier stages nothing either, so it mints a cursor the same way: a larger `limit` cannot reach rows past a 1,000-row page. |
+| Mint a canvas on spill or explicit `table_name` and re-stage a supplied canvas on each non-cursor call | Unnamed inline fits leave tenant slots free. A named first cohort must be joinable regardless of its size. Replacing even an empty result prevents SQL from serving earlier rows as current. |
 | `chembl_get_bioactivities` decides fit-vs-spill on `max(50_000, limit * 900)` characters and takes its inline rows from the walk's first `limit`, not from `spillover()`'s buffer | One budget cannot both hold `limit` wide rows and keep the fit line near `limit`: at 1,500 characters a row, CHEMBL203 Ki's 1,511-row null-potency view and CHEMBL1862 Ki's 1,146-row ranked view fit inline at `limit` 1000 and returned one page and a cursor with nothing staged, so neither view could be queried in SQL, and a buffer of 3,500-character rows still held only 432 of 1,000. Keeping the walk's first `limit` rows as they pass decouples the two: real rows average 770–975 characters, so 900 a row keeps the line at about `limit` rows, and every spill shows a full `limit`. |
 | The free-slot check for a second request reads the service's own count of paced requests, not the pacer | The framework `Pacer` has no non-recording probe, and running an empty task through it counted a wait (slot free) or a shed (none) in `mcp.pacer.*` for a request never sent. |
 | A read that ends unanswered after a 429 fails as `rate_limited`, with the stop on `cause` | The timeout only says the budget ran out; the rate limit names the wait the caller needs. A definitive response (404, 400) still settles the call as itself, and any other HTTP status answer clears the remembered 429. |
@@ -1014,7 +1058,7 @@ same name.
 | `molecule_chembl_ids` on `chembl_search_molecules`, not a `chembl_get_molecules` tool | A second tool would duplicate `MoleculeSchema` and `format()`; an additive optional input mirrors `target_chembl_ids` on `chembl_search_drugs`, and the two ID lists appear in the output only on the call that supplied the input, so a client's `tools/list` view of every other call is unchanged. |
 | An ID or InChIKey `query` with `max_phase_min` resolves to its one record and the filter is checked locally | Sending it to `/molecule/search` returned a ChEMBL ID's salts and padded an InChIKey with unrelated phase-4 drugs (58 extra at `max_phase_min` 4); the by-resource route has no filter, so the check lives in the service (`passesMaxPhaseMin`), as for the `exact` structure search. |
 | `include_family_forms` is an opt-in boolean, and the family read's `only=` widens only when it is set | Widening `only=` unconditionally would change every default request URL; a separate forms request would add a call the family read already makes. An always-on `family_forms` key would show an unexpected key to a client validating output under `additionalProperties: false`. |
-| A spill onto a supplied `canvas_id` registers under a per-call staging table and replaces the call's table only once it succeeds | Registering under the call's own name drops its earlier table before the first row lands, and `spillover()` drops a partly appended table on failure, so an upstream error or a cancellation mid-spill took the earlier rows with it. `registerAs` refuses an existing name, so the swap is drop-then-copy: one copy of the staged rows, measured on DuckDB at medians of 3.7 ms for 70 rows, 4.5 ms for 1,000, 19 ms for 17,000, and 45 ms for 50,000, against upstream pages that take 3–9 s per 1,000 rows. The drop and the copy run without the call's signal, so a cancellation cannot leave the call's name with no table; an engine fault inside the copy is the one outcome that still can. Swaps onto one table take turns in-process: two that interleaved failed the second in 20 of 20 simultaneous DuckDB trials (`Table with name bioactivities does not exist!`). An inline fit's re-stage of that table takes the same turn: unqueued, a re-stage started across the moment of a swap failed a call in 32 of 62 DuckDB races, the spill in 22 (`register_as_clash`, or the table missing at the copy) and the re-stage itself in 13 (a catalog write-write conflict, or the table dropped mid-append); with the turn, none of 62 failed. |
+| A spill onto a supplied `canvas_id` registers under a per-call staging table and replaces the call's table only once it succeeds | A per-call name keeps a long upstream walk outside the write queue while serializing publication with other calls targeting the same table. `registerAs` refuses an existing name, so the swap is drop-then-copy: one copy of the staged rows, measured on DuckDB at medians of 3.7 ms for 70 rows, 4.5 ms for 1,000, 19 ms for 17,000, and 45 ms for 50,000, against upstream pages that take 3–9 s per 1,000 rows. The drop and the copy run without the call's signal, so a cancellation cannot leave the call's name with no table; an engine fault inside the copy is the one outcome that still can. Swaps onto one table take turns in-process: two that interleaved failed the second in 20 of 20 simultaneous DuckDB trials (`Table with name bioactivities does not exist!`). An inline fit's re-stage of that table takes the same turn: unqueued, a re-stage started across the moment of a swap failed a call in 32 of 62 DuckDB races, the spill in 22 (`register_as_clash`, or the table missing at the copy) and the re-stage itself in 13 (a catalog write-write conflict, or the table dropped mid-append); with the turn, none of 62 failed. |
 | Non-primitive cells render as JSON, take the shared escape, and escape pipes | `String()` flattens a DuckDB STRUCT/LIST to `[object Object]`, which drops from `content[]` a value `structuredContent` carries in full. Escaping keeps one cell from breaking the table row it sits in; a line break is written as `&#10;` rather than folded to a space, which lost it. |
 | Upstream strings are escaped in `format()` and the enrichment trailer, never in the value | `structuredContent` is the record as ChEMBL wrote it; a backslash written into the value would reach it. One leaf module serves every tool, so the rules cannot drift. |
 | The escape marks only what CommonMark would read as markup, where it would | A backslash before every punctuation character would mangle what callers copy out of `content[]` — IDs, units, `[3H]` labels — for no rendering gain. `_` between two letters or digits can neither open nor close emphasis, and a `[` opens nothing until a `](` closes it. |

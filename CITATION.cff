@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: chembl-mcp-server
-abstract: "Link compounds to protein targets, rank bioactivity (IC50/Ki/EC50), and look up drug mechanisms and indications over ChEMBL via MCP. STDIO or Streamable HTTP."
+abstract: "Link compounds to protein targets, rank bioactivity (IC50/Ki/EC50), and explore drug mechanisms, indications, metabolism and structural alerts in ChEMBL via MCP. STDIO or Streamable HTTP."
 type: software
 authors:
   - family-names: Hand

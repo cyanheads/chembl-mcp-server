@@ -1,7 +1,7 @@
 {
   "name": "chembl-mcp-server",
   "version": "0.7.3",
-  "description": "Link compounds to protein targets, rank bioactivity, and look up drug mechanisms and indications.",
+  "description": "Explore ChEMBL bioactivity, drug mechanisms, indications, metabolism and structural alerts.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -14,8 +14,8 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "chembl-mcp-server",
-    "shortDescription": "Link compounds to protein targets, rank bioactivity, and look up drug mechanisms and indications.",
-    "longDescription": "Expose ChEMBL (EBI) over MCP — the curated link between compounds, protein targets, and measured bioactivity (IC50/Ki/EC50), plus drug mechanisms and clinical indications. Find compounds by name or structure, resolve a UniProt accession to a ChEMBL target, pull the most potent leads against it, look up a drug's mechanism and indications, and SQL large bioactivity sets via a DataCanvas spill.",
+    "shortDescription": "Explore ChEMBL bioactivity, drug mechanisms, indications, metabolism and structural alerts.",
+    "longDescription": "Expose ChEMBL (EBI) over MCP — the curated link between compounds, protein targets, and measured bioactivity (IC50/Ki/EC50), plus drug mechanisms and clinical indications. Find compounds by name or structure, resolve a UniProt accession to a ChEMBL target, pull the most potent leads against it, look up a drug's mechanism and indications, trace metabolites by drug or enzyme, check reported structural alerts, and query staged bioactivity sets with SQL.",
     "developerName": "cyanheads",
     "category": "research",
     "capabilities": ["Read"],

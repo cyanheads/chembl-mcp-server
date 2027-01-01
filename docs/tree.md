@@ -1,6 +1,6 @@
 # chembl-mcp-server - Directory Structure
 
-Generated on: 2026-12-18 14:19:49
+Generated on: 2027-01-01 03:28:43
 
 ```text
 chembl-mcp-server/
@@ -139,7 +139,6 @@ chembl-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -166,7 +165,9 @@ chembl-mcp-server/
 │   │   │       ├── chembl-get-bioactivities.tool.ts
 │   │   │       ├── chembl-get-documents.tool.ts
 │   │   │       ├── chembl-get-drug-info.tool.ts
+│   │   │       ├── chembl-get-structural-alerts.tool.ts
 │   │   │       ├── chembl-search-drugs.tool.ts
+│   │   │       ├── chembl-search-metabolism.tool.ts
 │   │   │       ├── chembl-search-molecules.tool.ts
 │   │   │       └── chembl-search-targets.tool.ts
 │   │   ├── count-noun.ts
@@ -176,8 +177,12 @@ chembl-mcp-server/
 │   │   ├── chembl/
 │   │   │   ├── chembl-service.ts
 │   │   │   ├── drug-search.ts
+│   │   │   ├── metabolism.ts
 │   │   │   ├── molecule-identifiers.ts
+│   │   │   ├── record-pages.ts
 │   │   │   ├── search-text.ts
+│   │   │   ├── smiles-bond-directions.ts
+│   │   │   ├── structural-alerts.ts
 │   │   │   └── types.ts
 │   │   └── canvas-accessor.ts
 │   └── index.ts
@@ -201,14 +206,17 @@ chembl-mcp-server/
 │   │   ├── chembl-bioactivities-spill-cap.test.ts
 │   │   ├── chembl-canvas-precision.test.ts
 │   │   ├── chembl-dataframe-tools.test.ts
+│   │   ├── chembl-drug-info-details.test.ts
 │   │   ├── chembl-get-assay.tool.test.ts
 │   │   ├── chembl-get-bioactivities.tool.test.ts
 │   │   ├── chembl-get-documents.tool.test.ts
 │   │   ├── chembl-get-drug-info.tool.test.ts
+│   │   ├── chembl-get-structural-alerts.tool.test.ts
 │   │   ├── chembl-input-gates.test.ts
 │   │   ├── chembl-query-types.test.ts
 │   │   ├── chembl-registration-gate.test.ts
 │   │   ├── chembl-search-drugs.tool.test.ts
+│   │   ├── chembl-search-metabolism.tool.test.ts
 │   │   ├── chembl-search-molecules.tool.test.ts
 │   │   ├── chembl-search-targets.tool.test.ts
 │   │   └── chembl-wire-contract.test.ts
