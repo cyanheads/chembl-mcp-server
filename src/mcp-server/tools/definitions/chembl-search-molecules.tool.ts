@@ -12,8 +12,8 @@
  * similarity or substructure SMILES as invalid_structure. An exact structure
  * search with no match returns an empty page whose notice says what ChEMBL holds
  * with the same connectivity, or that the lookup could not tell. A zero-hit
- * substructure search whose SMILES carries `/` or `\` bond-direction markers says
- * ChEMBL's substructure search matches none and names the marker-free SMILES; the
+ * substructure search with directions at both ends of one double bond suggests
+ * a retry with the marker-free SMILES. The
  * SMILES is sent unchanged. A canonical ChEMBL ID or an InChIKey query resolves to
  * its one record whether or not max_phase_min is set, the filter checked on that
  * record. molecule_chembl_ids reads a shortlist of IDs in one request (rows in the
@@ -40,6 +40,7 @@ import {
   passesMaxPhaseMin,
   SUBSTRUCTURE_SEARCH_CEILING,
 } from '@/services/chembl/chembl-service.js';
+import { hasMarkedDoubleBond } from '@/services/chembl/smiles-bond-directions.js';
 import type { ExactStructureMiss, MoleculePage, SearchType } from '@/services/chembl/types.js';
 
 /** The most molecules one call returns; a larger `limit` is served at this cap. */
@@ -60,9 +61,8 @@ const BROADEN_HINT: Record<SearchType, string> = {
 };
 
 /**
- * ChEMBL's substructure search matches nothing for a SMILES that fixes a double
- * bond's E/Z geometry with `/` or `\` markers, though the same SMILES without
- * them matches both isomers; `exact` and `similarity` read the markers fine.
+ * Paired markers can appear even on a symmetric structure with no E/Z isomers.
+ * Offer a broader search without assigning a cause to the miss.
  */
 function bondMarkerNotice(
   structure: string,
@@ -70,10 +70,10 @@ function bondMarkerNotice(
   maxPhaseMin: number | undefined,
 ): string {
   const markerFree = structure.replaceAll(/[/\\]/g, '');
-  const cause = `No compound matched ${what}. ChEMBL's substructure search returns no matches for a SMILES with E/Z bond-direction markers (/ or \\), even for a compound's own canonical SMILES: search "${markerFree}", the same SMILES without them, which matches both isomers.`;
+  const retry = `No compound matched ${what}. ChEMBL can miss substructure matches with E/Z bond-direction markers (/ or \\). Try "${markerFree}" to leave double-bond geometry unspecified.`;
   return maxPhaseMin === undefined
-    ? cause
-    : `${cause} If that still finds nothing, retry without max_phase_min: it keeps only compounds whose recorded max clinical phase is at least ${maxPhaseMin}, and one with no recorded phase never passes.`;
+    ? retry
+    : `${retry} If that still finds nothing, retry without max_phase_min: it keeps only compounds whose recorded max clinical phase is at least ${maxPhaseMin}, and one with no recorded phase never passes.`;
 }
 
 /**
@@ -233,13 +233,13 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       .string()
       .optional()
       .describe(
-        'SMILES string for structure search, e.g. "CC(=O)Oc1ccccc1C(=O)O". Required when search_type is exact/similarity/substructure. Sent to ChEMBL unchanged; for substructure, omit the / and \\ E/Z markers (ChEMBL matches none with them).',
+        'SMILES string for structure search, e.g. "CC(=O)Oc1ccccc1C(=O)O". Required when search_type is exact/similarity/substructure. Sent to ChEMBL unchanged. For substructure searches, omit / and \\ directions at both ends of a double bond to leave its geometry unspecified.',
       ),
     search_type: z
       .enum(['name', 'exact', 'similarity', 'substructure'])
       .default('name')
       .describe(
-        "name = text lookup (query); exact = matches ChEMBL's canonical SMILES, so a compound written another way misses, and the notice says what ChEMBL holds with the same connectivity; similarity = Tanimoto ≥ threshold; substructure = contains the structure, but ChEMBL's substructure search matches nothing for a SMILES with E/Z bond-direction markers (/ or \\), so write the substructure without them (the notice gives the marker-free SMILES). All structure modes need `structure`.",
+        "name = text lookup (query); exact = matches ChEMBL's canonical SMILES, so a compound written another way misses, and the notice says what ChEMBL holds with the same connectivity; similarity = Tanimoto ≥ threshold; substructure = contains the structure. ChEMBL can miss matches when directions (/ or \\) mark both ends of the same double bond. On a miss the notice gives the marker-free SMILES. All structure modes need `structure`.",
       ),
     similarity_threshold: z
       .number()
@@ -488,14 +488,6 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
       }`;
     }
 
-    const markedSubstructure =
-      searchType === 'substructure' &&
-      offset === 0 &&
-      structure !== undefined &&
-      /[/\\]/.test(structure)
-        ? structure
-        : undefined;
-
     ctx.enrich.total(page.totalCount);
     ctx.enrich({ totalCountCapped: page.totalCountCapped });
     /**
@@ -536,8 +528,13 @@ export const chemblSearchMolecules = tool('chembl_search_molecules', {
               ? ''
               : `, so max_phase_min=${maxPhaseMin} had nothing to filter`;
           tail = `No compound in ChEMBL has the canonical SMILES "${structure}"${unfiltered}. ${exactMissNotice(page.exactStructureMiss, maxPhaseMin)}`;
-        } else if (markedSubstructure !== undefined) {
-          const noMatch = bondMarkerNotice(markedSubstructure, what, maxPhaseMin);
+        } else if (
+          searchType === 'substructure' &&
+          offset === 0 &&
+          structure !== undefined &&
+          hasMarkedDoubleBond(structure)
+        ) {
+          const noMatch = bondMarkerNotice(structure, what, maxPhaseMin);
           tail = ceiling ? `${noMatch} ${ceiling}` : noMatch;
         } else {
           const noMatch =

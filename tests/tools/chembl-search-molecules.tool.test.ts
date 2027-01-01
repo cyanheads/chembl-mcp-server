@@ -585,10 +585,8 @@ describe('chembl_search_molecules — ChEMBL search ceilings (#42)', () => {
 });
 
 /**
- * ChEMBL's `/substructure` answers 0 matches for a SMILES that carries `/` or `\`
- * bond-direction markers, where the same SMILES without them matches (#77).
- * The fake mirrors that: its hit count depends only on whether the decoded query
- * carries a marker, and every request URL lands in the returned list.
+ * Force a miss for the fully marked examples and a hit for the marker-free
+ * retry. The partial-direction cases below use independent empty responses.
  */
 describe('chembl_search_molecules — substructure SMILES with E/Z markers (#77)', () => {
   const RESVERATROL = 'Oc1ccc(/C=C/c2cc(O)cc(O)c2)cc1';
@@ -618,7 +616,7 @@ describe('chembl_search_molecules — substructure SMILES with E/Z markers (#77)
   }
 
   const markerNotice = (what: string, plain: string) =>
-    `No compound matched ${what}. ChEMBL's substructure search returns no matches for a SMILES with E/Z bond-direction markers (/ or \\), even for a compound's own canonical SMILES: search "${plain}", the same SMILES without them, which matches both isomers.`;
+    `No compound matched ${what}. ChEMBL can miss substructure matches with E/Z bond-direction markers (/ or \\). Try "${plain}" to leave double-bond geometry unspecified.`;
 
   it.each([
     ['a / marker', RESVERATROL, RESVERATROL_PLAIN],
@@ -642,6 +640,53 @@ describe('chembl_search_molecules — substructure SMILES with E/Z markers (#77)
       expect(smilesOf(requests[0] as URL)).toBe(structure);
     },
   );
+
+  it.each(['C/C=C(/C)C', 'Br/C=C1CCCC/1'])(
+    'suggests a retry without assuming distinct isomers or a match for %s',
+    async (structure) => {
+      stub({ molecules: [], page_meta: { total_count: 0 } });
+      const { structured } = await call({ search_type: 'substructure', structure });
+      expect(structured.notice).toContain('leave double-bond geometry unspecified');
+      expect(structured.notice).not.toContain('both isomers');
+    },
+  );
+
+  it.each([
+    'Cl/C=C\\Br',
+    'C/C=C(/C)C(=O)O',
+    'C/C=C/C=C/C',
+    'C/C(Cl)=C(\\Br)I',
+    '[13CH3]/C=C/[NH2]',
+    'C/1=C/CCCCCCCC1',
+    'C%10=C/CCCCCCCC/%10',
+    'C=1/C(C)CCCCCCC/C1',
+  ])('recognizes directions at both ends of a double bond in %s', async (structure) => {
+    stub({ molecules: [], page_meta: { total_count: 0 } });
+    const { structured, lines } = await call({ search_type: 'substructure', structure });
+    expect(structured.notice).toContain('E/Z bond-direction');
+    expect(parseMarkdown(lines.join('\n')).text).toContain(structured.notice);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(smilesOf(new URL(firstUrl()))).toBe(structure);
+  });
+
+  it.each([
+    'FC(F)(F)c1ccc(C/C=Cc2cc(Cl)c(Br)c(I)c2)cc1',
+    'C/C=CC',
+    'CC=C\\C',
+    'C/C=C.C=C/C',
+    'C/C=CC=C/C',
+    'C/C(\\Cl)=CC',
+    'C/C(C=C)C/C',
+    'C/C=C1CCCCCCC1',
+    'C/C=CC(=O)O',
+    'C/C=C=C/C',
+  ])('keeps the generic hint when no double bond has two marked ends in %s', async (structure) => {
+    stub({ molecules: [], page_meta: { total_count: 0 } });
+    const { structured, lines } = await call({ search_type: 'substructure', structure });
+    expect(structured.notice).toContain('check the SMILES or try a smaller substructure');
+    expect(parseMarkdown(lines.join('\n')).text).toContain(structured.notice);
+    expect(smilesOf(new URL(firstUrl()))).toBe(structure);
+  });
 
   it('leaves the marker-free SMILES of the same compound matching, with no notice', async () => {
     stubMarkerUpstream();
