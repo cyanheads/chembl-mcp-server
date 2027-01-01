@@ -329,6 +329,30 @@ describe('chembl_get_bioactivities — spill row cap (#14)', () => {
     expect(fake.countForTenant({ tenantId: 'default' })).toBe(0);
   });
 
+  it('discloses the cap for a named first fit instead of minting a cursor (#89)', async () => {
+    const fake = new FakeDataCanvas();
+    setCanvas(fake.cast());
+    mockPagedUpstream({ honest: 200, pages: 4, perPage: 50 });
+    const { structured, text } = await runBoth({
+      target_chembl_id: 'CHEMBL203',
+      table_name: 'cohort',
+      limit: 200,
+    });
+    expect(structured).toMatchObject({
+      spilled: false,
+      staged_row_count: TEST_CAP,
+      truncated: true,
+      truncated_by: 'row_cap',
+      table_name: 'cohort',
+      notice: expect.stringContaining('CHEMBL_MAX_SPILL_ROWS'),
+    });
+    expect(structured).not.toHaveProperty('nextCursor');
+    expect(
+      fake.canvases.get(String(structured.canvas_id))?.tables.get('cohort')?.rows,
+    ).toHaveLength(TEST_CAP);
+    expect(text).toContain('truncated: yes (truncated_by: row_cap)');
+  });
+
   it('holds an inline-fit re-stage on a supplied canvas to the cap too (#31)', async () => {
     const fake = new FakeDataCanvas();
     setCanvas(fake.cast());

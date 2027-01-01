@@ -20,7 +20,7 @@ import {
 } from '@/mcp-server/input-normalization.js';
 import { mdInline, mdNotice } from '@/mcp-server/markdown-text.js';
 import { getChemblService } from '@/services/chembl/chembl-service.js';
-import { normalizeSearchText } from '@/services/chembl/search-text.js';
+import { normalizeSearchText, optionalSearchText } from '@/services/chembl/search-text.js';
 
 /** The most targets one call returns; a larger `limit` is served at this cap. */
 const MAX_LIMIT = 100;
@@ -158,16 +158,16 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
       .string()
       .optional()
       .describe(
-        'Gene symbol or other recorded component synonym, e.g. "EGFR" or "COX-2" (case-insensitive exact match).',
+        'Gene symbol or other recorded component synonym, e.g. "EGFR" or "COX-2" (case-insensitive exact match). Pasted dashes, curly quotes and space separators match as ASCII.',
       ),
     organism: z
       .string()
       .optional()
       .describe(
-        'Restrict to a source organism by the scientific name ChEMBL records, e.g. "Homo sapiens" (case-insensitive exact match) — a common name such as "human" matches nothing.',
+        'Restrict to a source organism by the scientific name ChEMBL records, e.g. "Homo sapiens" (case-insensitive exact match) — a common name such as "human" matches nothing. Pasted dashes, curly quotes and space separators match as ASCII.',
       ),
     target_type: optionalCodeInput.describe(
-      'Restrict to one target class, named in full, e.g. "SINGLE PROTEIN" or "PROTEIN COMPLEX" (exact match on the whole class, case-insensitive here) — a partial class such as "PROTEIN" matches nothing.',
+      'Restrict to one target class, named in full, e.g. "SINGLE PROTEIN" or "PROTEIN COMPLEX" (exact match on the whole class, case-insensitive here) — a partial class such as "PROTEIN" matches nothing. Pasted dashes, curly quotes and space separators match as ASCII.',
     ),
     limit: z
       .number()
@@ -250,9 +250,9 @@ export const chemblSearchTargets = tool('chembl_search_targets', {
     const nameQuery = targetChemblId || !query ? undefined : normalizeSearchText(query);
     // Every accession and target type ChEMBL records is uppercase; the schema has trimmed and uppercased both.
     const accession = input.accession;
-    const geneSymbol = input.gene_symbol?.trim() || undefined;
-    const organism = input.organism?.trim() || undefined;
-    const targetType = input.target_type;
+    const geneSymbol = optionalSearchText(input.gene_symbol);
+    const organism = optionalSearchText(input.organism);
+    const targetType = optionalSearchText(input.target_type);
     if (!query && !accession && !geneSymbol) {
       throw ctx.fail('missing_input');
     }

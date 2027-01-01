@@ -380,13 +380,43 @@ describe('chembl_search_targets — a target ID as query, and the zero-hit notic
     expect(ascii[0]).toContain('pref_name__icontains=growth+factor');
   });
 
-  it('echoes the normalized query in the zero-hit notice and leaves gene_symbol alone (#81)', async () => {
+  it('matches pasted exact filters across both name branches and on exact lookups (#90)', async () => {
+    const requests = stubTargetUpstream();
+    const gene = await call({
+      gene_symbol: 'COX–2',
+      organism: 'Homo\u00a0sapiens',
+      target_type: 'single\u00a0protein',
+    });
+    expect(idsOf(gene.structured.targets)).toEqual(['CHEMBL230']);
+    expect(gene.lines.join('\n')).toContain('CHEMBL230');
+    requests.length = 0;
+    const cells = await call({ query: 'HeLa', target_type: 'cell–line' });
+    expect(idsOf(cells.structured.targets)).toEqual(['CHEMBL399']);
+    expect(requests.map(({ searchParams }) => searchParams.get('target_type'))).toEqual([
+      'CELL-LINE',
+      'CELL-LINE',
+      'CELL-LINE',
+    ]);
+  });
+
+  it('echoes the normalized query and exact filters in the zero-hit notice (#81, #90)', async () => {
     stubTargetUpstream();
-    const result = await call({ query: 'ZZ\u20139', gene_symbol: 'COX\u20132' });
+    const result = await call({
+      query: 'ZZ\u20139',
+      gene_symbol: 'COX\u20132',
+      organism: 'O’Brien',
+      accession: 'p–1',
+      target_type: 'cell–line',
+    });
     expect(result.structured.targets).toEqual([]);
     const notice = String(result.structured.notice);
     expect(notice).toContain('query="ZZ-9"');
-    expect(notice).toContain('gene_symbol="COX\u20132"');
+    for (const surface of [notice, parseMarkdown(result.lines.join('\n')).text]) {
+      expect(surface).toContain('gene_symbol="COX-2"');
+      expect(surface).toContain('target_type="CELL-LINE"');
+      expect(surface).toContain('organism="O\'Brien"');
+      expect(surface).toContain('accession="P–1"');
+    }
   });
 
   it.each([false, true])(
@@ -1115,11 +1145,21 @@ describe('chembl_search_targets — cursor pagination', () => {
     stubTargetCorpus(7);
     const result = await runToolContract(chemblSearchTargets, { query: 'kinase', cursor });
     expect(result.structuredContent).toMatchObject({
-      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_cursor' } },
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          reason: 'invalid_cursor',
+          recovery: {
+            hint: 'Omit cursor to start again, or pass the previous nextCursor unchanged.',
+          },
+        },
+      },
     });
     expect(result.content).toContainEqual({
       type: 'text',
-      text: expect.stringContaining('from the previous response'),
+      text: expect.stringContaining(
+        'Recovery: Omit `cursor` to start again, or pass the previous nextCursor unchanged.',
+      ),
     });
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -1133,13 +1173,17 @@ describe('chembl_search_targets — cursor pagination', () => {
         data: {
           reason: 'invalid_cursor',
           cursor: `${'!'.repeat(50)}...`,
-          recovery: { hint: expect.stringContaining('next-page cursor') },
+          recovery: {
+            hint: 'Omit cursor to start again, or pass the previous nextCursor unchanged.',
+          },
         },
       },
     });
     expect(result.content).toContainEqual({
       type: 'text',
-      text: expect.stringContaining('next-page `cursor`'),
+      text: expect.stringContaining(
+        'Recovery: Omit `cursor` to start again, or pass the previous nextCursor unchanged.',
+      ),
     });
     expect(fetchMock).not.toHaveBeenCalled();
   });

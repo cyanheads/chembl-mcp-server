@@ -8,7 +8,7 @@
  * provider underneath is replaced, by an in-memory one that repeats the provider
  * behavior the handlers reach — `registerTable`, `query` (scripted rows, plus the
  * `registerAs` copy of one table into a new one), `describe`, `drop` — with the
- * provider's own refusals (`async_iterable_requires_schema`, `empty_input`,
+ * provider's own refusals (`empty_input`,
  * `invalid_query_bounds`, `missing_table`, `register_as_clash`) carrying its
  * message, reason, and recovery hint as written in its source, in its check
  * order. Pass `new FakeDataCanvas().cast()` to `setCanvas(...)`, and inspect
@@ -142,10 +142,8 @@ class FakeDuckdbProvider implements IDataCanvasProvider {
 
   /**
    * As in the DuckDB provider: the table name is gated, then the schema is
-   * settled — the explicit one, or the framework's inference from the first 100
-   * rows of a sync source (an async source without a schema, or an empty one,
-   * is refused) — and every column name gated. Rows are then appended as the
-   * source yields them, checking the signal between rows, into a table only
+   * settled from an explicit schema or a sample of up to 100 rows. Each column
+   * name is gated and rows are appended, checking the signal between rows, into a table only
    * this call sees (`pending`), which replaces the one under the name when the
    * source ends. The provider runs the drop, create, and append in one
    * transaction, so a registration that fails part-way leaves the previous
@@ -163,21 +161,13 @@ class FakeDuckdbProvider implements IDataCanvasProvider {
     const state = this.held(canvasId);
     assertValidIdentifier(name, 'table');
     options?.signal?.throwIfAborted();
-    const sync =
-      typeof (rows as AsyncIterable<unknown>)[Symbol.asyncIterator] === 'function'
-        ? undefined
-        : (rows as Iterable<Record<string, unknown>>)[Symbol.iterator]();
+    const iterator =
+      Symbol.asyncIterator in rows ? rows[Symbol.asyncIterator]() : rows[Symbol.iterator]();
     const sniffed: Record<string, unknown>[] = [];
     let schema = options?.schema;
     if (!schema) {
-      if (!sync) {
-        throw validationError(
-          'Schema must be provided explicitly when registering rows from an AsyncIterable.',
-          { reason: 'async_iterable_requires_schema', tableName: name },
-        );
-      }
       while (sniffed.length < SCHEMA_SNIFF_ROWS) {
-        const next = sync.next();
+        const next = await iterator.next();
         if (next.done) break;
         sniffed.push(next.value);
       }
@@ -196,11 +186,10 @@ class FakeDuckdbProvider implements IDataCanvasProvider {
         stored.push(Object.fromEntries(columns.map((col) => [col.name, row[col.name] ?? null])));
       };
       for (const row of sniffed) append(row);
-      if (sync) {
-        for (let next = sync.next(); !next.done; next = sync.next()) append(next.value);
-      } else {
-        for await (const row of rows as AsyncIterable<Record<string, unknown>>) append(row);
+      for (let next = await iterator.next(); !next.done; next = await iterator.next()) {
+        append(next.value);
       }
+      options?.signal?.throwIfAborted();
       state.tables.set(name, table);
     } finally {
       state.pending.delete(name);
@@ -339,7 +328,7 @@ function copyTable(
         reason: 'missing_table',
         tableName: sourceName,
         recovery: {
-          hint: "Re-run the tool that produced this table to stage it again, or list the currently staged tables with this server's dataframe-describe tool.",
+          hint: 'Re-run the tool that produced this table to stage it again, or check the name against the one that tool returned.',
         },
       },
     );

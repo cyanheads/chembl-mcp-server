@@ -140,14 +140,20 @@ export interface Target {
 export interface Mechanism {
   /** Action type, e.g. "INHIBITOR" | "AGONIST" | "ANTAGONIST". */
   action_type: string | null;
+  binding_site_comment: string | null;
+  direct_interaction: boolean | null;
+  mechanism_comment: string | null;
   /** Mechanism of action, e.g. "Epidermal growth factor receptor erbB1 inhibitor". */
   mechanism_of_action: string | null;
   /** The form of the drug's family the mechanism is recorded on, e.g. a salt. */
   molecule_chembl_id: string | null;
   /** Sources for this mechanism, in upstream order. */
   refs: DrugReference[];
+  selectivity_comment: string | null;
   /** ChEMBL target ID the mechanism acts on. */
   target_chembl_id: string | null;
+  variant_accession: string | null;
+  variant_mutation: string | null;
 }
 
 /** One form of a family an indication is recorded on, at that form's own highest phase for it. */
@@ -312,6 +318,8 @@ export interface DrugInfo {
   parent_molecule_chembl_id: string;
   /** Preferred name. */
   pref_name: string | null;
+  /** Present only when the caller opted out of citations on every list. */
+  refs_omitted?: true;
   /** Withdrawal and boxed-warning records. Empty is authoritative only when `warnings_status` is `complete`. */
   warnings: Warning[];
   /** Why `warnings` failed; `null` unless `warnings_status` is `failed`. */
@@ -546,7 +554,11 @@ export type VariantFilter = { kind: 'wild_type' } | { kind: 'mutation'; mutation
 export interface GetActivitiesOptions {
   assayChemblId?: string | undefined;
   assayType?: string | undefined;
+  dataValidity?: 'with_comment' | 'without_comment' | undefined;
   documentChemblId?: string | undefined;
+  documentYearMax?: number | undefined;
+  documentYearMin?: number | undefined;
+  excludeDuplicates?: boolean | undefined;
   /**
    * The molecule scope: one form's own measurements (`form`, the
    * `molecule_chembl_id` filter), or every form's under a family parent (`family`,
@@ -570,6 +582,7 @@ export interface GetActivitiesOptions {
   pchemblValueMin?: number | undefined;
   /** Defaults to `potency_ranked` when omitted. */
   potencyView?: PotencyView | undefined;
+  standardRelation?: string | undefined;
   standardType?: string | undefined;
   targetChemblId?: string | undefined;
   variant?: VariantFilter | undefined;

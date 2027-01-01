@@ -1,13 +1,19 @@
 /**
  * @fileoverview Tests for the search-text fold (#81): pasted Unicode dashes, curly
- * quotes, and space separators reach ChEMBL's `icontains` filters as ASCII.
+ * quotes, and space separators reach ChEMBL's substring and exact text filters as ASCII.
  * @module tests/services/search-text
  */
 
 import { describe, expect, it } from 'vitest';
-import { normalizeSearchText } from '@/services/chembl/search-text.js';
+import { normalizeSearchText, optionalSearchText } from '@/services/chembl/search-text.js';
 
 describe('normalizeSearchText (#81)', () => {
+  it('trims optional text without inventing a filter for a blank (#90)', () => {
+    expect(optionalSearchText(undefined)).toBeUndefined();
+    expect(optionalSearchText(' \u00a0 ')).toBeUndefined();
+    expect(optionalSearchText('  COX–2  ')).toBe('COX-2');
+  });
+
   it.each([
     ['\u2010', '-'],
     ['\u2011', '-'],

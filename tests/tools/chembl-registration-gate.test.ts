@@ -6,7 +6,7 @@
  * while the registry skips it — so it stays absent from tools/list. Two layers
  * are verified: the env-var → boolean parse (including the stringbool
  * semantics), and the gate index.ts applies — the raw definition when the flag
- * is on, the wrapped one when off, with the ten-tool manifest constant either
+ * is on, the wrapped one when off, with the twelve-tool manifest constant either
  * way and the always-on tools untouched. Then the real wiring: the
  * non-throwing flag read `src/index.ts` gates on at module load, and `index.ts`
  * itself loaded with `createApp` stubbed — an invalid server env value must not
@@ -37,7 +37,9 @@ import { chemblGetAssay } from '@/mcp-server/tools/definitions/chembl-get-assay.
 import { chemblGetBioactivities } from '@/mcp-server/tools/definitions/chembl-get-bioactivities.tool.js';
 import { chemblGetDocuments } from '@/mcp-server/tools/definitions/chembl-get-documents.tool.js';
 import { chemblGetDrugInfo } from '@/mcp-server/tools/definitions/chembl-get-drug-info.tool.js';
+import { chemblGetStructuralAlerts } from '@/mcp-server/tools/definitions/chembl-get-structural-alerts.tool.js';
 import { chemblSearchDrugs } from '@/mcp-server/tools/definitions/chembl-search-drugs.tool.js';
+import { chemblSearchMetabolism } from '@/mcp-server/tools/definitions/chembl-search-metabolism.tool.js';
 import { chemblSearchMolecules } from '@/mcp-server/tools/definitions/chembl-search-molecules.tool.js';
 import { chemblSearchTargets } from '@/mcp-server/tools/definitions/chembl-search-targets.tool.js';
 
@@ -75,6 +77,8 @@ const ALWAYS_ON = [
   chemblSearchTargets,
   chemblGetDrugInfo,
   chemblSearchDrugs,
+  chemblSearchMetabolism,
+  chemblGetStructuralAlerts,
   chemblGetAssay,
   chemblGetDocuments,
   chemblDataframeQuery,
@@ -123,13 +127,13 @@ describe('chembl_dataframe_drop — registration gate', () => {
     // skip registration, so a wrapped tool is never the raw definition.
     expect(drop).toBeDefined();
     expect(drop).not.toBe(chemblDataframeDrop);
-    expect(tools).toHaveLength(10);
+    expect(tools).toHaveLength(12);
   });
 
   it('hands the registry the raw definition when the flag is on', () => {
     const tools = registeredTools(true);
     expect(tools.find((t) => t.name === 'chembl_dataframe_drop')).toBe(chemblDataframeDrop);
-    expect(tools).toHaveLength(10);
+    expect(tools).toHaveLength(12);
   });
 
   it('preserves the definition through the wrapper', () => {
@@ -139,7 +143,7 @@ describe('chembl_dataframe_drop — registration gate', () => {
     expect(drop?.handler).toBe(chemblDataframeDrop.handler);
   });
 
-  it('always registers the eight core tools regardless of the flag', () => {
+  it('always registers the core tools regardless of the flag', () => {
     for (const flag of [false, true]) {
       const names = registeredTools(flag).map((t) => t.name);
       expect(names).toContain('chembl_search_molecules');
@@ -278,7 +282,9 @@ describe('src/index.ts — server config parsed in setup() (#30)', () => {
     vi.stubEnv('CHEMBL_DATAFRAME_DROP_ENABLED', 'true');
     const { options, drop, dropEntry } = await loadIndex();
     expect(dropEntry).toBe(drop);
-    expect(options.tools).toHaveLength(10);
+    expect(options.tools).toHaveLength(12);
+    expect(options.tools.map((entry) => entry.name)).toContain('chembl_search_metabolism');
+    expect(options.tools.map((entry) => entry.name)).toContain('chembl_get_structural_alerts');
     expect(options.tools.find((entry) => entry.name === 'chembl_search_drugs')).toBeDefined();
     expect(runSetup(options)).toBeUndefined();
   });

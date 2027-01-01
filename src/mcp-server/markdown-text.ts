@@ -156,3 +156,16 @@ export function mdNotice(notice: string): string {
   }
   return `> ${line}`;
 }
+
+/**
+ * A URL as a CommonMark link destination in pointy brackets, which holds any
+ * character but a line break and an unescaped `<` or `>`. The brackets, the
+ * backslash, and `&` (which would open a character reference) take a backslash
+ * and a line break is percent-encoded, so a reader parses back the URL as
+ * written, percent-encoding only what a URL cannot hold, as `encodeURI` does.
+ */
+export function linkDestination(url: string): string {
+  return url
+    .replace(/[\\<>&]/g, (char) => `\\${char}`)
+    .replace(/\r\n?|\n/g, (lineBreak) => encodeURIComponent(lineBreak));
+}

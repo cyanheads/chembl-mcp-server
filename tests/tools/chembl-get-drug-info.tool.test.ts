@@ -49,7 +49,7 @@ let fetchMock: ReturnType<typeof vi.fn>;
 function routeFetch(routes: Array<{ match: string; body: unknown; status?: number }>): void {
   const defaults: typeof routes = [
     { match: '/molecule.json', body: { molecules: [] } },
-    { match: '/drug_warning.json', body: { drug_warnings: [] } },
+    { match: '/drug_warning.json', body: { drug_warnings: [], page_meta: { total_count: 0 } } },
   ];
   fetchMock.mockImplementation((input: unknown) => {
     const url = typeof input === 'string' ? input : String((input as Request).url);
@@ -311,11 +311,11 @@ describe('chembl_get_drug_info — composition', () => {
       },
       {
         match: '/mechanism.json?parent_molecule_chembl_id=CHEMBL999999&',
-        body: { mechanisms: [] },
+        body: { mechanisms: [], page_meta: { total_count: 0 } },
       },
       {
         match: '/drug_indication.json?parent_molecule_chembl_id=CHEMBL999999&',
-        body: { drug_indications: [] },
+        body: { drug_indications: [], page_meta: { total_count: 0 } },
       },
     ]);
     const c = ctx();
@@ -895,6 +895,12 @@ describe('chembl_get_drug_info format()', () => {
     refs: [],
   };
   const MECHANISM = {
+    direct_interaction: null,
+    mechanism_comment: null,
+    selectivity_comment: null,
+    binding_site_comment: null,
+    variant_mutation: null,
+    variant_accession: null,
     target_chembl_id: 'CHEMBL221',
     mechanism_of_action: 'Cyclooxygenase inhibitor',
     action_type: 'INHIBITOR',
@@ -1069,6 +1075,7 @@ describe('chembl_get_drug_info format()', () => {
     first_approval: 2003,
     mechanisms: [
       {
+        ...MECHANISM,
         target_chembl_id: strings.target,
         mechanism_of_action: strings.mechanism,
         action_type: strings.action,
@@ -1797,7 +1804,10 @@ describe('chembl_get_drug_info — sections (#65)', () => {
       .map(([url]) => String(url).replace('https://www.ebi.ac.uk/chembl/api/data/', ''))
       .sort();
 
-  /** The warnings request's `only=`: the fields the warning rows are read with. */
+  const MECHANISM_ONLY =
+    'only=action_type%2Cbinding_site_comment%2Cdirect_interaction%2Cmechanism_comment%2Cmechanism_of_action%2Cmechanism_refs%2Cmolecule_chembl_id%2Cselectivity_comment%2Ctarget_chembl_id%2Cvariant_sequence';
+  const INDICATION_ONLY =
+    'only=efo_id%2Cefo_term%2Cindication_refs%2Cmax_phase_for_ind%2Cmesh_heading%2Cmesh_id%2Cmolecule_chembl_id';
   const WARNING_ONLY =
     'only=efo_id%2Cefo_term%2Cmolecule_chembl_id%2Cwarning_class%2Cwarning_country%2Cwarning_description%2Cwarning_refs%2Cwarning_type%2Cwarning_year';
 
@@ -1805,8 +1815,8 @@ describe('chembl_get_drug_info — sections (#65)', () => {
   const fullReads = (indicationFilter = '') =>
     [
       'molecule/CHEMBL941.json',
-      'mechanism.json?parent_molecule_chembl_id=CHEMBL941&limit=1000',
-      `drug_indication.json?parent_molecule_chembl_id=CHEMBL941${indicationFilter}&limit=1000`,
+      `mechanism.json?parent_molecule_chembl_id=CHEMBL941&${MECHANISM_ONLY}&limit=1000`,
+      `drug_indication.json?parent_molecule_chembl_id=CHEMBL941${indicationFilter}&${INDICATION_ONLY}&limit=1000`,
       `drug_warning.json?parent_molecule_chembl_id=CHEMBL941&${WARNING_ONLY}&limit=1000`,
       'molecule.json?molecule_hierarchy__parent_chembl_id=CHEMBL941&only=black_box_warning%2Cwithdrawn_flag&limit=1000',
     ].sort();
@@ -1863,7 +1873,7 @@ describe('chembl_get_drug_info — sections (#65)', () => {
     expect(requests()).toEqual(
       [
         'molecule/CHEMBL122.json',
-        'mechanism.json?parent_molecule_chembl_id=CHEMBL122&limit=1000',
+        `mechanism.json?parent_molecule_chembl_id=CHEMBL122&${MECHANISM_ONLY}&limit=1000`,
         'drug_indication.json?parent_molecule_chembl_id=CHEMBL122&only=drugind_id&limit=1',
         'drug_warning.json?parent_molecule_chembl_id=CHEMBL122&only=warning_id&limit=1',
         'molecule.json?molecule_hierarchy__parent_chembl_id=CHEMBL122&only=black_box_warning%2Cwithdrawn_flag&limit=1000',
@@ -2132,7 +2142,7 @@ describe('chembl_get_drug_info — sections (#65)', () => {
    */
   it.each([
     [5, '5 rows'],
-    [0.5, '0.5 rows'],
+    [1, '1 row'],
   ])(
     'renders a full read that returns no row under a total of %s without blaming sections, on both surfaces',
     async (total, rows) => {
@@ -2145,7 +2155,9 @@ describe('chembl_get_drug_info — sections (#65)', () => {
         },
       ]);
       const result = await runToolContract(chemblGetDrugInfo, { molecule_chembl_id: 'CHEMBL25' });
-      expect(requests()).toContain('mechanism.json?parent_molecule_chembl_id=CHEMBL25&limit=1000');
+      expect(requests()).toContain(
+        `mechanism.json?parent_molecule_chembl_id=CHEMBL25&${MECHANISM_ONLY}&limit=1000`,
+      );
       expect(result.structuredContent).toMatchObject({
         mechanisms: [],
         mechanisms_status: 'truncated',

@@ -902,6 +902,44 @@ describe('ChemblService.streamActivities — potency view selects the isnull fil
     }
   });
 
+  it.each([undefined, null, -1, 0.5, '0'])(
+    'reports an unknown activity total (%s) as an upstream failure on counts and pages',
+    async (total) => {
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(jsonResponse({ activities: [], page_meta: { total_count: total } })),
+      );
+      const svc = new ChemblService(config);
+      const ctx = createMockContext();
+      const filter = { targetChemblId: 'CHEMBL203' };
+      const failure = { data: { reason: 'upstream_unavailable' } };
+      await expect(svc.countActivities(filter, ctx)).rejects.toMatchObject(failure);
+      await expect(svc.streamActivities(filter, ctx).next()).rejects.toMatchObject(failure);
+    },
+  );
+
+  it('rejects an activity total contradicted by rows on the same response', async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        jsonResponse({ activities: [{ activity_id: 1 }], page_meta: { total_count: 0 } }),
+      ),
+    );
+    const svc = new ChemblService(config);
+    const ctx = createMockContext();
+    const filter = { targetChemblId: 'CHEMBL203' };
+    const failure = { data: { reason: 'upstream_unavailable' } };
+    await expect(svc.countActivities(filter, ctx)).rejects.toMatchObject(failure);
+    await expect(svc.streamActivities(filter, ctx).next()).rejects.toMatchObject(failure);
+  });
+
+  it('rejects a missing activity list even with a valid count', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ page_meta: { total_count: 3 } }));
+    const rows = new ChemblService(config).streamActivities(
+      { targetChemblId: 'CHEMBL203' },
+      createMockContext(),
+    );
+    await expect(rows.next()).rejects.toMatchObject({ data: { reason: 'upstream_unavailable' } });
+  });
+
   it('selects activity_id alone on the count, whatever the filters (#78)', async () => {
     const svc = new ChemblService(config);
     const filters: GetActivitiesOptions[] = [
@@ -1057,20 +1095,10 @@ describe('ChemblService.streamActivities — the view page walk (#32)', () => {
     expect(viewRequests(fetchMock.mock.calls).map((p) => p.get('offset'))).toEqual(['0', '4']);
   });
 
-  it('stops after one page when page_meta is missing, rather than walking blind', async () => {
+  it('stops after one page when a full page has no total to guide the walk', async () => {
     const rows = Array.from({ length: 4 }, (_, i) => ranked(100 + i, (9 - i / 10).toFixed(2)));
-    fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({ activities: rows })));
-    const svc = new ChemblService({ ...config, maxPageSize: 4 });
-    const ids: number[] = [];
-    // Bounded, so a walk that never stops fails here instead of hanging the run.
-    for await (const row of svc.streamActivities(
-      { targetChemblId: 'CHEMBL203' },
-      createMockContext({ tenantId: 'default' }),
-    )) {
-      ids.push(row.activity_id);
-      if (ids.length > 8) break;
-    }
-    expect(ids).toHaveLength(4);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ activities: rows }));
+    await expect(walk()).rejects.toMatchObject({ data: { reason: 'upstream_unavailable' } });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
@@ -2148,7 +2176,7 @@ describe('ChemblService activities — comments, variant, and source document (#
    * Every request one call can make — the honest count, a page of either view, and
    * every page of the spill walk — under one set of filters, as its query params.
    */
-  async function requestsUnder(variant: GetActivitiesOptions['variant']) {
+  async function requestsUnder(extra: GetActivitiesOptions) {
     fetchMock.mockImplementation(
       activityCorpus({
         rows: Array.from({ length: 10 }, (_, i) => ({
@@ -2159,7 +2187,7 @@ describe('ChemblService activities — comments, variant, and source document (#
     );
     const svc = new ChemblService({ ...config, maxPageSize: 4 });
     const ctx = createMockContext({ tenantId: 'default' });
-    const filters: GetActivitiesOptions = { targetChemblId: 'CHEMBL203', variant };
+    const filters: GetActivitiesOptions = { targetChemblId: 'CHEMBL203', ...extra };
     await svc.countActivities(filters, ctx);
     for (const potencyView of ['potency_ranked', 'null_potency'] as const) {
       for await (const _row of svc.streamActivities({ ...filters, potencyView, offset: 4 }, ctx)) {
@@ -2178,6 +2206,51 @@ describe('ChemblService activities — comments, variant, and source document (#
   }
 
   it.each([
+    ['with_comment', 'false'],
+    ['without_comment', 'true'],
+  ] as const)(
+    'keeps %s and the other filters on every activity request',
+    async (dataValidity, isNull) => {
+      const filters: GetActivitiesOptions = {
+        dataValidity,
+        documentYearMin: 2004,
+        documentYearMax: 2021,
+        excludeDuplicates: true,
+        standardRelation: '<=',
+        standardType: 'IC50',
+      };
+      const requests = await requestsUnder(filters);
+      expect(requests).toHaveLength(8);
+      await new ChemblService(config).findStandardTypeSpelling(filters, createMockContext());
+      const spelling = new URL(String(fetchMock.mock.calls.at(-1)?.[0])).searchParams;
+      expect(spelling.get('standard_type__iexact')).toBe('IC50');
+      for (const params of [...requests, spelling]) {
+        expect(params.get('data_validity_comment__isnull')).toBe(isNull);
+        expect(params.get('potential_duplicate')).toBe('0');
+        expect(params.get('document_year__gte')).toBe('2004');
+        expect(params.get('document_year__lte')).toBe('2021');
+        expect(params.get('standard_relation')).toBe('<=');
+      }
+    },
+  );
+
+  it('omits inactive curation filters from every request', async () => {
+    const requests = await requestsUnder({ excludeDuplicates: false });
+    expect(requests).toHaveLength(8);
+    for (const params of requests) {
+      for (const key of [
+        'potential_duplicate',
+        'data_validity_comment__isnull',
+        'standard_relation',
+        'document_year__gte',
+        'document_year__lte',
+      ]) {
+        expect(params.has(key)).toBe(false);
+      }
+    }
+  });
+
+  it.each([
     ['omitted', undefined, null, null],
     ['wild type', { kind: 'wild_type' } as const, 'true', null],
     [
@@ -2189,7 +2262,7 @@ describe('ChemblService activities — comments, variant, and source document (#
   ])(
     'sends the %s variant filter on the count and every page of both walks',
     async (_name, variant, isnull, iexact) => {
-      const requests = await requestsUnder(variant);
+      const requests = await requestsUnder({ variant });
       // 1 count + 2 pages per view (offsets 4, 8) + the 3-page spill (0, 4, 8).
       expect(requests).toHaveLength(8);
       for (const params of requests) {

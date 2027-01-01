@@ -18,7 +18,7 @@ import { getCanvas } from '@/services/canvas-accessor.js';
 export const chemblDataframeDrop = tool('chembl_dataframe_drop', {
   title: 'chembl-dataframe-drop',
   description:
-    'Drop a named staged table from a canvas to free its memory early. Returns dropped: true if the table existed and was removed, false if the canvas is live but holds no table by that name (never staged on it, or already dropped). An unknown or expired canvas_id fails as canvas_not_found instead — an expired canvas has already freed its tables. Rarely needed — a staged table lasts exactly as long as its canvas, which by default expires 24 hours after its last use and at most 7 days after it was created, freeing every table on it; reach for this only to free a large table early in a long session. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
+    'Drop a named staged table from a canvas to free its memory early. Returns dropped: true if the table existed and was removed, false if the canvas is live but holds no table by that name (never staged on it, or already dropped). An unknown or expired canvas_id fails as canvas_not_found instead — an expired canvas has already freed its tables. Rarely needed — a staged table lasts exactly as long as its canvas, which by default expires 24 hours after its last use and at most 7 days after it was created, freeing every table on it. On unauthenticated HTTP, a full pool can reclaim a canvas after 10 idle minutes. Reach for this only to free a large table early in a long session. Unavailable when the server sets CANVAS_PROVIDER_TYPE=none.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: true,
@@ -66,11 +66,8 @@ export const chemblDataframeDrop = tool('chembl_dataframe_drop', {
       throw ctx.fail('canvas_disabled');
     }
     /**
-     * The framework sets its own recovery hint on these two failures, and a
-     * throw-site hint outranks a contract entry's. Both hints are staging advice
-     * (re-stage the data; pick another table name) that a drop cannot follow, so
-     * they are re-raised under this tool's contract with the original on
-     * `cause`. Every other canvas error passes through unchanged.
+     * Keep the drop-specific messages and the framework failure on cause.
+     * The contract supplies recovery for a table that cannot be dropped.
      */
     try {
       const instance = await canvas.acquire(input.canvas_id, ctx);

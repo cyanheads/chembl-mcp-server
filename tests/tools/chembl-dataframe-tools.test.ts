@@ -826,6 +826,51 @@ describe('chembl_dataframe_drop — table-name rejections (#26)', () => {
 });
 
 describe('dataframe tools — format()', () => {
+  it('leaves ordinary column names and table separators unchanged', () => {
+    const text = renderQuery({
+      rows: [{ jak1_ic50: 1, pchembl_value: 9 }],
+      row_count: 1,
+      truncated: false,
+    });
+    expect(text.split('\n').slice(2)).toEqual([
+      '| jak1_ic50 | pchembl_value |',
+      '| --- | --- |',
+      '| 1 | 9 |',
+    ]);
+  });
+
+  it('keeps aliased and computed headers in their own cells as literal text', () => {
+    const alias = 'a|b\\|c\n[link](x)';
+    const rows = [{ [alias]: 1, _name_: 2, '(pchembl_value * 2)': 3 }];
+    const header = renderQuery({ rows, row_count: 1, truncated: false }).split('\n')[2] ?? '';
+    expect(header).toContain('a\\|b');
+    expect(header.match(/(?<!\\)\|/g)).toHaveLength(4);
+    const parsed = parseMarkdown(header);
+    expect(parsed.text).toBe(`| ${alias} | _name_ | (pchembl_value * 2) |`);
+    expect(markupNodes(parsed.nodes)).toEqual([]);
+    expect(Object.keys(rows[0] ?? {})).toEqual([alias, '_name_', '(pchembl_value * 2)']);
+  });
+
+  it('preserves table and column names and types in a rendered description', () => {
+    const blocks = chemblDataframeDescribe.format!({
+      tables: [
+        {
+          name: '_jak1_',
+          kind: 'table',
+          row_count: 1,
+          columns: [
+            { name: '[x](y)', type: "ENUM('*a*')" },
+            { name: 'jak1_ic50', type: 'DOUBLE' },
+          ],
+        },
+      ],
+    });
+    const parsed = parseMarkdown((blocks[0] as { text: string }).text);
+    expect(parsed.text).toBe("_jak1_ (table, 1 rows)\n[x](y) ENUM('*a*'), jak1_ic50 DOUBLE");
+    expect(parsed.nodes.has('strong')).toBe(true);
+    expect(markupNodes(parsed.nodes)).toEqual([]);
+  });
+
   it('query renders a markdown table with the row count', () => {
     const blocks = chemblDataframeQuery.format!({
       rows: [{ molecule_chembl_id: 'CHEMBL1', med: 7.4 }],

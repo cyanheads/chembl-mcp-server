@@ -32,7 +32,10 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import type { ServerConfig } from '@/config/server-config.js';
 import { type DrugSearchOptions, type DrugSearchResult, searchDrugRecords } from './drug-search.js';
+import { type MetabolismOptions, searchMetabolism } from './metabolism.js';
 import { CHEMBL_ID, INCHI_KEY } from './molecule-identifiers.js';
+import { incompletePage, type ReadRecords } from './record-pages.js';
+import { getStructuralAlerts, type StructuralAlertOptions } from './structural-alerts.js';
 import type {
   Activity,
   Assay,
@@ -577,6 +580,29 @@ function normalizeDrugReferences(refs?: RawDrugReference[] | null): DrugReferenc
   }));
 }
 
+interface RawMechanism {
+  action_type?: string | null;
+  binding_site_comment?: string | null;
+  direct_interaction?: number | null;
+  mechanism_comment?: string | null;
+  mechanism_of_action?: string | null;
+  mechanism_refs?: RawDrugReference[] | null;
+  molecule_chembl_id?: string | null;
+  selectivity_comment?: string | null;
+  target_chembl_id?: string | null;
+  variant_sequence?: { accession?: string | null; mutation?: string | null } | null;
+}
+
+interface RawIndication {
+  efo_id?: string | null;
+  efo_term?: string | null;
+  indication_refs?: RawDrugReference[] | null;
+  max_phase_for_ind?: number | string | null;
+  mesh_heading?: string | null;
+  mesh_id?: string | null;
+  molecule_chembl_id?: string | null;
+}
+
 /** Raw upstream drug-warning row: exactly the fields {@link ChemblService.getWarnings} reads. */
 interface RawWarning {
   efo_id?: string | null;
@@ -590,8 +616,38 @@ interface RawWarning {
   warning_year?: number | string | null;
 }
 
-/** Every key of {@link RawWarning}, the warnings request's `only=` — tied to the type as {@link FORM_FLAG_FIELDS} is. */
-const WARNING_FIELDS = Object.keys({
+/** Precompute both projections so opting out excludes citations on the upstream read too. */
+function drugFields(fields: Record<string, true>) {
+  const names = Object.keys(fields);
+  const cited = names.join(',');
+  const uncited = names.filter((key) => !key.endsWith('_refs')).join(',');
+  return (includeRefs: boolean) => (includeRefs ? cited : uncited);
+}
+
+const mechanismFields = drugFields({
+  action_type: true,
+  binding_site_comment: true,
+  direct_interaction: true,
+  mechanism_comment: true,
+  mechanism_of_action: true,
+  mechanism_refs: true,
+  molecule_chembl_id: true,
+  selectivity_comment: true,
+  target_chembl_id: true,
+  variant_sequence: true,
+} satisfies Record<keyof RawMechanism, true>);
+
+const indicationFields = drugFields({
+  efo_id: true,
+  efo_term: true,
+  indication_refs: true,
+  max_phase_for_ind: true,
+  mesh_heading: true,
+  mesh_id: true,
+  molecule_chembl_id: true,
+} satisfies Record<keyof RawIndication, true>);
+
+const warningFields = drugFields({
   efo_id: true,
   efo_term: true,
   molecule_chembl_id: true,
@@ -608,6 +664,28 @@ export const DRUG_INFO_SECTIONS = ['mechanisms', 'indications', 'warnings'] as c
 
 /** One list {@link ChemblService.getDrugInfo} can return. */
 export type DrugInfoSection = (typeof DRUG_INFO_SECTIONS)[number];
+
+/** A missing array cannot establish an empty list. Only a short, populated page can stand on its own without metadata. */
+function familyPage<T>(
+  section: DrugInfoSection,
+  rows: T[] | undefined,
+  meta: RawPageMeta | undefined,
+  limit: number,
+) {
+  if (Array.isArray(rows)) {
+    const total = meta?.total_count;
+    if (typeof total === 'number' && Number.isSafeInteger(total) && total >= rows.length) {
+      return { rows, totalCount: total };
+    }
+    if (meta === undefined && rows.length > 0 && rows.length < limit) {
+      return { rows, totalCount: rows.length };
+    }
+  }
+  throw serviceUnavailable(`ChEMBL did not return a usable page of the family's ${section}.`, {
+    reason: 'upstream_unavailable',
+    recovery: { hint: 'Re-call chembl_get_drug_info to retry.' },
+  });
+}
 
 /**
  * Each drug-info list's ChEMBL resource, and the row ID a count-only read of it
@@ -746,6 +824,20 @@ interface RawTarget {
 /** Raw upstream page_meta — only `total_count` is read. */
 interface RawPageMeta {
   total_count?: number;
+}
+
+/** Both the count and the view walk need an authoritative total to report coverage. */
+function activityTotal(page: { page_meta?: RawPageMeta; activities?: unknown[] }): number {
+  const total = page.page_meta?.total_count;
+  if (
+    total === undefined ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    (Array.isArray(page.activities) && total < page.activities.length)
+  ) {
+    throw incompletePage();
+  }
+  return total;
 }
 
 /**
@@ -1377,6 +1469,35 @@ export class ChemblService {
     );
   }
 
+  /** All pages and supporting lookups in a single search share one deadline. */
+  private recordReader(operation: string, ctx: Context): ReadRecords {
+    const deadline = new CallDeadline(CALL_DEADLINE_MS);
+    return (resource, params) => {
+      ctx.signal.throwIfAborted();
+      return this.fetchList(this.buildUrl(resource, params), operation, ctx, deadline);
+    };
+  }
+
+  /** A page of metabolism records in ascending met_id order. */
+  searchMetabolism(options: MetabolismOptions, ctx: Context) {
+    return searchMetabolism(
+      this.recordReader('ChemblService.searchMetabolism', ctx),
+      options,
+      this.maxPageSize,
+      ctx,
+    );
+  }
+
+  /** Match exact molecule records before assigning the reported alerts. */
+  getStructuralAlerts(options: StructuralAlertOptions, ctx: Context) {
+    return getStructuralAlerts(
+      this.recordReader('ChemblService.getStructuralAlerts', ctx),
+      options,
+      this.maxPageSize,
+      ID_LOOKUP_CAP,
+    );
+  }
+
   // --- Molecules ---------------------------------------------------------
 
   /**
@@ -1976,6 +2097,14 @@ export class ChemblService {
     if (opts.assayChemblId) params.assay_chembl_id = opts.assayChemblId;
     if (opts.documentChemblId) params.document_chembl_id = opts.documentChemblId;
     if (opts.standardType) params.standard_type = opts.standardType;
+    if (opts.standardRelation) params.standard_relation = opts.standardRelation;
+    if (opts.excludeDuplicates) params.potential_duplicate = 0;
+    if (opts.dataValidity) {
+      params.data_validity_comment__isnull =
+        opts.dataValidity === 'without_comment' ? 'true' : 'false';
+    }
+    if (opts.documentYearMin !== undefined) params.document_year__gte = opts.documentYearMin;
+    if (opts.documentYearMax !== undefined) params.document_year__lte = opts.documentYearMax;
     if (opts.pchemblValueMin !== undefined) params.pchembl_value__gte = opts.pchemblValueMin;
     if (opts.assayType) params.assay_type = opts.assayType;
     if (opts.organism) params.target_organism__iexact = opts.organism;
@@ -1995,7 +2124,7 @@ export class ChemblService {
    * WITHOUT the pchembl_value presence filter {@link streamActivities} applies — so
    * the result is the honest full total (measurements with AND without a derivable
    * pchembl_value). One `limit: 1` request selecting `activity_id` alone, since
-   * only `page_meta` is read. The handler reports this as `totalCount`, so the
+   * only the total and returned list length matter. The handler reports this as `totalCount`, so the
    * preview's potency filter never silently redefines what the total represents.
    * The `/activity` list answers no match with an empty page, so a 404 fails as
    * `upstream_unavailable` ({@link listRouteFailure}). The request sits outside the
@@ -2015,14 +2144,14 @@ export class ChemblService {
       only: 'activity_id',
     });
     const operation = 'ChemblService.countActivities';
-    const raw = await this.fetchList<{ page_meta?: RawPageMeta }>(
+    const raw = await this.fetchList<{ page_meta?: RawPageMeta; activities?: unknown[] }>(
       url,
       operation,
       ctx,
       deadline,
       signal && { signal },
     );
-    return raw.page_meta?.total_count ?? 0;
+    return activityTotal(raw);
   }
 
   /**
@@ -2112,7 +2241,7 @@ export class ChemblService {
 
   /**
    * One page of an activity view ({@link activityPageUrl}): its raw rows and the
-   * view's `page_meta.total_count` (0 when page_meta is absent). A page past the
+   * view's required `page_meta.total_count`. A page past the
    * last match is an empty 200, so a 404 fails as `upstream_unavailable`
    * ({@link listRouteFailure}) under the caller's `operation`; every other failure
    * passes through, its budget-stop `cause` included.
@@ -2133,7 +2262,8 @@ export class ChemblService {
       deadline,
       request,
     );
-    return { rows: raw.activities ?? [], total: raw.page_meta?.total_count ?? 0 };
+    if (!Array.isArray(raw.activities)) throw incompletePage();
+    return { rows: raw.activities, total: activityTotal(raw) };
   }
 
   /**
@@ -2346,30 +2476,36 @@ export class ChemblService {
     parentChemblId: string,
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
+    includeRefs = true,
   ): Promise<ListPage<Mechanism>> {
-    const url = this.familyListUrl('mechanisms', parentChemblId, { limit: this.maxPageSize });
+    const url = this.familyListUrl('mechanisms', parentChemblId, {
+      only: mechanismFields(includeRefs),
+      limit: this.maxPageSize,
+    });
     const raw = await this.fetchJson<{
-      mechanisms?: Array<{
-        molecule_chembl_id?: string | null;
-        target_chembl_id?: string | null;
-        mechanism_of_action?: string | null;
-        action_type?: string | null;
-        mechanism_refs?: RawDrugReference[] | null;
-      }>;
+      mechanisms?: RawMechanism[];
       page_meta?: RawPageMeta;
     }>(url, 'ChemblService.getMechanisms', ctx, deadline);
-    const items = (raw.mechanisms ?? []).map((m) => ({
+    const { rows, totalCount } = familyPage(
+      'mechanisms',
+      raw.mechanisms,
+      raw.page_meta,
+      this.maxPageSize,
+    );
+    const items = rows.map((m) => ({
       molecule_chembl_id: toStringOrNull(m.molecule_chembl_id),
       target_chembl_id: toStringOrNull(m.target_chembl_id),
       mechanism_of_action: toStringOrNull(m.mechanism_of_action),
       action_type: toStringOrNull(m.action_type),
-      refs: normalizeDrugReferences(m.mechanism_refs),
+      direct_interaction: toFlagOrNull(m.direct_interaction),
+      mechanism_comment: toStringOrNull(m.mechanism_comment),
+      selectivity_comment: toStringOrNull(m.selectivity_comment),
+      binding_site_comment: toStringOrNull(m.binding_site_comment),
+      variant_mutation: toStringOrNull(m.variant_sequence?.mutation),
+      variant_accession: toStringOrNull(m.variant_sequence?.accession),
+      refs: includeRefs ? normalizeDrugReferences(m.mechanism_refs) : [],
     }));
-    return {
-      items,
-      rowCount: items.length,
-      totalCount: raw.page_meta?.total_count ?? items.length,
-    };
+    return { items, rowCount: items.length, totalCount };
   }
 
   /**
@@ -2394,26 +2530,24 @@ export class ChemblService {
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
     phaseMin?: number,
+    includeRefs = true,
   ): Promise<ListPage<Indication>> {
     const url = this.familyListUrl(
       'indications',
       parentChemblId,
-      { limit: this.maxPageSize },
+      { only: indicationFields(includeRefs), limit: this.maxPageSize },
       phaseMin,
     );
     const raw = await this.fetchJson<{
-      drug_indications?: Array<{
-        efo_id?: string | null;
-        efo_term?: string | null;
-        max_phase_for_ind?: number | string | null;
-        mesh_heading?: string | null;
-        mesh_id?: string | null;
-        molecule_chembl_id?: string | null;
-        indication_refs?: RawDrugReference[] | null;
-      }>;
+      drug_indications?: RawIndication[];
       page_meta?: RawPageMeta;
     }>(url, 'ChemblService.getIndications', ctx, deadline);
-    const rows = raw.drug_indications ?? [];
+    const { rows, totalCount } = familyPage(
+      'indications',
+      raw.drug_indications,
+      raw.page_meta,
+      this.maxPageSize,
+    );
     /** The higher of two phases, an unknown phase yielding to a known one. */
     const higher = (a: number | null, b: number | null) =>
       a === null ? b : b === null ? a : Math.max(a, b);
@@ -2443,7 +2577,7 @@ export class ChemblService {
         items.push(indication);
       }
       const { indication, refsSeen } = group;
-      for (const ref of normalizeDrugReferences(row.indication_refs)) {
+      for (const ref of includeRefs ? normalizeDrugReferences(row.indication_refs) : []) {
         const refKey = JSON.stringify([ref.ref_type, ref.ref_id, ref.ref_url]);
         if (refsSeen.has(refKey)) continue;
         refsSeen.add(refKey);
@@ -2457,11 +2591,7 @@ export class ChemblService {
         indication.forms.push({ molecule_chembl_id: form, max_phase_for_ind: phase });
       }
     }
-    return {
-      items,
-      rowCount: rows.length,
-      totalCount: raw.page_meta?.total_count ?? rows.length,
-    };
+    return { items, rowCount: rows.length, totalCount };
   }
 
   /**
@@ -2475,9 +2605,10 @@ export class ChemblService {
     parentChemblId: string,
     ctx: Context,
     deadline = new CallDeadline(CALL_DEADLINE_MS),
+    includeRefs = true,
   ): Promise<ListPage<Warning>> {
     const url = this.familyListUrl('warnings', parentChemblId, {
-      only: WARNING_FIELDS.join(','),
+      only: warningFields(includeRefs),
       limit: this.maxPageSize,
     });
     const raw = await this.fetchJson<{ drug_warnings?: RawWarning[]; page_meta?: RawPageMeta }>(
@@ -2486,7 +2617,13 @@ export class ChemblService {
       ctx,
       deadline,
     );
-    const items = (raw.drug_warnings ?? []).map((row) => ({
+    const { rows, totalCount } = familyPage(
+      'warnings',
+      raw.drug_warnings,
+      raw.page_meta,
+      this.maxPageSize,
+    );
+    const items = rows.map((row) => ({
       warning_type: toStringOrNull(row.warning_type),
       warning_class: toStringOrNull(row.warning_class),
       warning_country: toStringOrNull(row.warning_country),
@@ -2495,13 +2632,9 @@ export class ChemblService {
       efo_id: toStringOrNull(row.efo_id),
       efo_term: toStringOrNull(row.efo_term),
       molecule_chembl_id: toStringOrNull(row.molecule_chembl_id),
-      refs: normalizeDrugReferences(row.warning_refs),
+      refs: includeRefs ? normalizeDrugReferences(row.warning_refs) : [],
     }));
-    return {
-      items,
-      rowCount: items.length,
-      totalCount: raw.page_meta?.total_count ?? items.length,
-    };
+    return { items, rowCount: items.length, totalCount };
   }
 
   /**
@@ -2664,11 +2797,13 @@ export class ChemblService {
     {
       deadline = new CallDeadline(CALL_DEADLINE_MS),
       includeFamilyForms = false,
+      includeRefs = true,
       indicationPhaseMin,
       sections = new Set(DRUG_INFO_SECTIONS),
     }: {
       deadline?: CallDeadline;
       includeFamilyForms?: boolean | undefined;
+      includeRefs?: boolean | undefined;
       indicationPhaseMin?: number | undefined;
       sections?: ReadonlySet<DrugInfoSection>;
     } = {},
@@ -2685,9 +2820,11 @@ export class ChemblService {
         ? read()
         : this.countFamilyRows<T>(section, parent, ctx, deadline, indicationPhaseMin);
     const [mechanisms, indications, warnings, familyForms] = await Promise.allSettled([
-      list('mechanisms', () => this.getMechanisms(parent, ctx, deadline)),
-      list('indications', () => this.getIndications(parent, ctx, deadline, indicationPhaseMin)),
-      list('warnings', () => this.getWarnings(parent, ctx, deadline)),
+      list('mechanisms', () => this.getMechanisms(parent, ctx, deadline, includeRefs)),
+      list('indications', () =>
+        this.getIndications(parent, ctx, deadline, indicationPhaseMin, includeRefs),
+      ),
+      list('warnings', () => this.getWarnings(parent, ctx, deadline, includeRefs)),
       this.getFamilyFlags(parent, ctx, deadline, includeFamilyForms),
     ]);
     ctx.signal.throwIfAborted();
@@ -2735,6 +2872,7 @@ export class ChemblService {
       withdrawn: family.withdrawn,
       black_box_warning: family.black_box_warning,
       family_read: { status: familyList.status, failure: familyList.failure },
+      ...(!includeRefs && { refs_omitted: true }),
       mechanisms: mechanismList.items,
       mechanisms_status: mechanismList.status,
       mechanisms_total_count: mechanismList.totalCount,

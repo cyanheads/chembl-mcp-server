@@ -80,6 +80,15 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 const ctx = () => createMockContext({ tenantId: 'default' });
 
+const NO_MECHANISM_DETAILS = {
+  direct_interaction: null,
+  mechanism_comment: null,
+  selectivity_comment: null,
+  binding_site_comment: null,
+  variant_mutation: null,
+  variant_accession: null,
+};
+
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
@@ -2381,6 +2390,7 @@ describe('ChemblService.getDrugInfo — Promise.allSettled composition', () => {
     });
     expect(info.mechanisms).toEqual([
       {
+        ...NO_MECHANISM_DETAILS,
         molecule_chembl_id: 'CHEMBL939',
         target_chembl_id: 'CHEMBL203',
         mechanism_of_action: 'EGFR inhibitor',
@@ -2439,6 +2449,19 @@ describe('ChemblService.getMechanisms / getIndications — page envelope (#6)', 
     fetchMock.mockResolvedValueOnce(jsonResponse({ mechanisms: [{ action_type: 'INHIBITOR' }] }));
     const page = await new ChemblService(config).getMechanisms('CHEMBL25', ctx());
     expect(page.totalCount).toBe(1);
+  });
+
+  it.each([
+    { mechanisms: [{}], page_meta: { total_count: 0 } },
+    { mechanisms: [], page_meta: { total_count: 0.5 } },
+    { mechanisms: [{}], page_meta: { next: '/mechanism.json?offset=1' } },
+    { mechanisms: [{}] },
+  ])('rejects a missing or inconsistent count on a bounded page (%j)', async (body) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(body));
+    const service = new ChemblService({ ...config, maxPageSize: 1 });
+    await expect(service.getMechanisms('CHEMBL25', ctx())).rejects.toMatchObject({
+      data: { reason: 'upstream_unavailable' },
+    });
   });
 });
 
@@ -2623,6 +2646,7 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
     // The parent ID alone records no mechanism; the family records two, on the salt.
     expect(parent.mechanisms).toEqual([
       {
+        ...NO_MECHANISM_DETAILS,
         molecule_chembl_id: 'CHEMBL1642',
         target_chembl_id: 'CHEMBL1862',
         mechanism_of_action: 'Tyrosine-protein kinase ABL inhibitor',
@@ -2630,6 +2654,7 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
         refs: [],
       },
       {
+        ...NO_MECHANISM_DETAILS,
         molecule_chembl_id: 'CHEMBL1642',
         target_chembl_id: 'CHEMBL1936',
         mechanism_of_action: 'Stem cell growth factor receptor inhibitor',
@@ -2846,6 +2871,7 @@ describe('ChemblService.getDrugInfo — the parent family (#36)', () => {
     expect(info.parent_molecule_chembl_id).toBe('CHEMBL1201352');
     expect(info.mechanisms).toEqual([
       {
+        ...NO_MECHANISM_DETAILS,
         molecule_chembl_id: 'CHEMBL1200549',
         target_chembl_id: 'CHEMBL2362997',
         mechanism_of_action: 'Muscle-type nicotinic acetylcholine receptor antagonist',
@@ -3455,6 +3481,10 @@ describe('ChemblService.getDrugInfo — sections (#65)', () => {
     expect(sent('mechanism.json')).toEqual([
       [
         ['parent_molecule_chembl_id', 'CHEMBL941'],
+        [
+          'only',
+          'action_type,binding_site_comment,direct_interaction,mechanism_comment,mechanism_of_action,mechanism_refs,molecule_chembl_id,selectivity_comment,target_chembl_id,variant_sequence',
+        ],
         ['limit', '1000'],
       ],
     ]);

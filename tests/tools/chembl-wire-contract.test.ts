@@ -42,7 +42,9 @@ import { chemblGetAssay } from '@/mcp-server/tools/definitions/chembl-get-assay.
 import { chemblGetBioactivities } from '@/mcp-server/tools/definitions/chembl-get-bioactivities.tool.js';
 import { chemblGetDocuments } from '@/mcp-server/tools/definitions/chembl-get-documents.tool.js';
 import { chemblGetDrugInfo } from '@/mcp-server/tools/definitions/chembl-get-drug-info.tool.js';
+import { chemblGetStructuralAlerts } from '@/mcp-server/tools/definitions/chembl-get-structural-alerts.tool.js';
 import { chemblSearchDrugs } from '@/mcp-server/tools/definitions/chembl-search-drugs.tool.js';
+import { chemblSearchMetabolism } from '@/mcp-server/tools/definitions/chembl-search-metabolism.tool.js';
 import { chemblSearchMolecules } from '@/mcp-server/tools/definitions/chembl-search-molecules.tool.js';
 import { chemblSearchTargets } from '@/mcp-server/tools/definitions/chembl-search-targets.tool.js';
 import { initChemblService } from '@/services/chembl/chembl-service.js';
@@ -59,6 +61,8 @@ const TOOLS = [
   { def: chemblSearchTargets, valid: { accession: 'P00533' } },
   { def: chemblGetDrugInfo, valid: { molecule_chembl_id: 'CHEMBL941', sections: ['mechanisms'] } },
   { def: chemblSearchDrugs, valid: { target_chembl_id: 'CHEMBL1862' } },
+  { def: chemblSearchMetabolism, valid: { target_chembl_id: 'CHEMBL340' } },
+  { def: chemblGetStructuralAlerts, valid: { molecule_chembl_ids: ['CHEMBL25'] } },
   { def: chemblGetAssay, valid: { assay_chembl_ids: ['CHEMBL674637'] } },
   { def: chemblGetDocuments, valid: { document_chembl_ids: ['CHEMBL3351701'] } },
   { def: chemblDataframeQuery, valid: { canvas_id: MINTED_CANVAS_ID, sql: 'SELECT 1' } },
@@ -175,7 +179,7 @@ describe('canvas_id input shape', () => {
     },
   );
 
-  /** The optional field reads a blank as omitted (#45): a canvas is minted only if the view spills. */
+  /** The optional field reads a blank as omitted (#45): an explicit table name can still request staging. */
   it('reads a blank canvas_id on chembl_get_bioactivities as omitted', () => {
     const omitted = chemblGetBioactivities.input.parse({ molecule_chembl_id: 'CHEMBL25' });
     for (const blank of ['', '   ', '\t']) {
@@ -316,8 +320,8 @@ const HOSTILE_INPUT = '[x](https://x.org) *a* &amp; `b`';
 describe('a notice reads the same on both wire surfaces (#69)', () => {
   const noticeTools = TOOLS.map((t) => t.def).filter((def) => 'notice' in (def.enrichment ?? {}));
 
-  it('covers the seven tools that declare a notice', () => {
-    expect(noticeTools).toHaveLength(7);
+  it('covers the nine tools that declare a notice', () => {
+    expect(noticeTools).toHaveLength(9);
   });
 
   it.each(noticeTools.map((def) => [def.name, def] as const))(
@@ -666,6 +670,18 @@ const ADVERTISED_FORMS = [
     refused: [''],
   },
   {
+    def: chemblSearchMetabolism,
+    field: 'metabolite_chembl_id',
+    admitted: [' chembl3040018 ', 'CHEMBL25'],
+    refused: ['25', 'aspirin'],
+  },
+  {
+    def: chemblGetStructuralAlerts,
+    field: 'molecule_chembl_ids',
+    admitted: [[' chembl25 ', 'CHEMBL25'], Array(1000).fill('CHEMBL1')],
+    refused: [[], ['aspirin'], [''], 'CHEMBL25', Array(1001).fill('CHEMBL1')],
+  },
+  {
     def: chemblGetAssay,
     field: 'assay_chembl_ids',
     admitted: [
@@ -770,6 +786,11 @@ describe('advertised input schemas admit every raw form the handlers normalize (
     });
     expect(Object.fromEntries(advertised)).toEqual({
       chembl_search_drugs: { required: undefined, additionalProperties: false },
+      chembl_search_metabolism: { required: undefined, additionalProperties: false },
+      chembl_get_structural_alerts: {
+        required: ['molecule_chembl_ids'],
+        additionalProperties: false,
+      },
       chembl_search_molecules: { required: undefined, additionalProperties: false },
       chembl_get_bioactivities: { required: undefined, additionalProperties: false },
       chembl_search_targets: { required: undefined, additionalProperties: false },
@@ -808,6 +829,7 @@ interface SchemaNode {
   $schema?: string;
   additionalProperties?: boolean;
   anyOf?: SchemaNode[];
+  const?: unknown;
   description?: string;
   enum?: readonly unknown[];
   items?: SchemaNode;
@@ -820,6 +842,7 @@ const SHAPE_KEYWORDS = new Set([
   '$schema',
   'additionalProperties',
   'anyOf',
+  'const',
   'description',
   'enum',
   'items',
@@ -833,6 +856,7 @@ function shapeLabel(node: SchemaNode): string {
   const unmodeled = Object.keys(node).filter((keyword) => !SHAPE_KEYWORDS.has(keyword));
   if (unmodeled.length > 0) throw new Error(`schemaShape does not model ${unmodeled.join(', ')}`);
   if (node.anyOf) return node.anyOf.map(shapeLabel).join(' | ');
+  if ('const' in node) return `${node.type}(${JSON.stringify(node.const)})`;
   const members = node.enum ? `(${node.enum.join(',')})` : '';
   return `${[node.type].flat().join('|')}${members}${node.additionalProperties === false ? ' closed' : ''}`;
 }
@@ -884,16 +908,18 @@ describe('chembl_get_drug_info sections (#65)', () => {
     });
   });
 
-  it('advertises include_family_forms as an optional boolean, and nothing else new', () => {
+  it('advertises family forms and source citations as optional booleans', () => {
     const schema = advertisedInput(chemblGetDrugInfo);
     expect(Object.keys(schema.properties).sort()).toEqual([
       'include_family_forms',
+      'include_refs',
       'indication_phase_min',
       'molecule_chembl_id',
       'sections',
     ]);
     expect(schema.required).toEqual(['molecule_chembl_id']);
     expect(schema.properties.include_family_forms).toMatchObject({ type: 'boolean' });
+    expect(schema.properties.include_refs).toMatchObject({ type: 'boolean' });
     expect(schema.properties.include_family_forms).not.toHaveProperty('default');
   });
 
@@ -949,11 +975,10 @@ describe('chembl_get_drug_info sections (#65)', () => {
 describe('chembl_get_drug_info output schema (#65)', () => {
   /**
    * The success shape `tools/list` widens and advertises: the declared output with
-   * its enrichment. Pinned to 0.7.0's, so selecting sections changes descriptions
-   * only — a left-out list reports through the existing statuses, never a new
-   * member, an optional list field, or a retyped count.
+   * its enrichment. Omitted sections still report through the same required
+   * lists and counts. Citation omission has its own optional flag.
    */
-  it("keeps 0.7.0's types, required fields, and enums", () => {
+  it('advertises the mechanism fields, citation flag and list states', () => {
     const success = chemblGetDrugInfo.output.extend(chemblGetDrugInfo.enrichment ?? {});
     expect(schemaShape(z.toJSONSchema(success) as SchemaNode)).toEqual([
       '$: object closed',
@@ -964,12 +989,19 @@ describe('chembl_get_drug_info output schema (#65)', () => {
       '$.first_approval: number|null',
       '$.withdrawn: boolean|null',
       '$.black_box_warning: boolean|null',
+      '$.refs_omitted?: boolean(true)',
       '$.mechanisms: array',
       '$.mechanisms[]: object closed',
       '$.mechanisms[].target_chembl_id: string|null',
       '$.mechanisms[].mechanism_of_action: string|null',
       '$.mechanisms[].action_type: string|null',
       '$.mechanisms[].molecule_chembl_id: string|null',
+      '$.mechanisms[].direct_interaction: boolean|null',
+      '$.mechanisms[].mechanism_comment: string|null',
+      '$.mechanisms[].selectivity_comment: string|null',
+      '$.mechanisms[].binding_site_comment: string|null',
+      '$.mechanisms[].variant_mutation: string|null',
+      '$.mechanisms[].variant_accession: string|null',
       '$.mechanisms[].refs: array',
       '$.mechanisms[].refs[]: object closed',
       '$.mechanisms[].refs[].ref_type: string|null',

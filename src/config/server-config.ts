@@ -77,7 +77,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(false)
     .describe(
-      'Opt-in toggle for the chembl_dataframe_drop tool. Off by default — a staged table lives as long as its canvas, which expires on its sliding CANVAS_TTL_MS or its CANVAS_ABSOLUTE_CAP_MS cap and frees its tables; set true only to free a large staged table early in a long session.',
+      'Enable chembl_dataframe_drop to free a large staged table early. Off by default. CANVAS_TTL_MS and CANVAS_ABSOLUTE_CAP_MS limit canvas lifetime. On unauthenticated HTTP, a full pool can reclaim a canvas after 10 idle minutes.',
     ),
 });
 

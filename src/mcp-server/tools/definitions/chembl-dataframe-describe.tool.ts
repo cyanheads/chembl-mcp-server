@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { CanvasIdSchema } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { mdInline, mdLineStart } from '@/mcp-server/markdown-text.js';
 import { getCanvas } from '@/services/canvas-accessor.js';
 
 export const chemblDataframeDescribe = tool('chembl_dataframe_describe', {
@@ -80,8 +81,8 @@ export const chemblDataframeDescribe = tool('chembl_dataframe_describe', {
       return [{ type: 'text', text: 'No tables staged on this canvas.' }];
     }
     const blocks = result.tables.map((t) => {
-      const cols = t.columns.map((c) => `${c.name} ${c.type}`).join(', ');
-      return `**${t.name}** (${t.kind}, ${t.row_count} rows)\n${cols}`;
+      const cols = t.columns.map((c) => `${mdLineStart(c.name)} ${mdInline(c.type)}`).join(', ');
+      return `**${mdInline(t.name)}** (${t.kind}, ${t.row_count} rows)\n${cols}`;
     });
     return [{ type: 'text', text: blocks.join('\n\n') }];
   },

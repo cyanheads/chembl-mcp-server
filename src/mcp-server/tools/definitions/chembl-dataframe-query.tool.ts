@@ -146,18 +146,14 @@ export const chemblDataframeQuery = tool('chembl_dataframe_query', {
         .array(z.string())
         .length(result.columns.length)
         .parse(metadata.rows[0]?.column_types);
-      const occurrences = new Map<string, number>();
+      /**
+       * The framework returns the same names as the row keys, including suffixes
+       * on repeated names. When an explicit alias collides with a generated key,
+       * the last column supplies both the value and its type.
+       */
       for (const [index, name] of result.columns.entries()) {
-        /**
-         * DuckDB-Node's row objects suffix repeated names with :1, :2, ...;
-         * query() uses different suffixes, so map by position, not metadata name.
-         * A later explicit alias can overwrite a generated key; its type wins too.
-         */
-        const occurrence = occurrences.get(name) ?? 0;
-        occurrences.set(name, occurrence + 1);
-        const key = occurrence === 0 ? name : `${name}:${occurrence}`;
         // The parsed metadata array has exactly result.columns.length entries.
-        integerColumns.set(key, INTEGER_TYPES.has(columnTypes[index] as string));
+        integerColumns.set(name, INTEGER_TYPES.has(columnTypes[index] as string));
       }
     }
     const rows = coerceIntegerStrings(result.rows, integerColumns);
@@ -178,7 +174,7 @@ export const chemblDataframeQuery = tool('chembl_dataframe_query', {
       return [{ type: 'text', text: 'Query returned no rows.' }];
     }
     const columns = Object.keys(result.rows[0] ?? {});
-    const head = `| ${columns.join(' | ')} |`;
+    const head = `| ${columns.map(renderCell).join(' | ')} |`;
     const sep = `| ${columns.map(() => '---').join(' | ')} |`;
     const body = result.rows.map((row) => renderRow(row, columns)).join('\n');
     const trunc = result.truncated

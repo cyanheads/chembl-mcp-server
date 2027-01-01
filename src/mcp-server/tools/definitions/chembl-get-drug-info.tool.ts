@@ -19,7 +19,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { count } from '@/mcp-server/count-noun.js';
 import { moleculeRefInput } from '@/mcp-server/input-normalization.js';
-import { mdInline, mdLineStart, mdNotice } from '@/mcp-server/markdown-text.js';
+import { linkDestination, mdInline, mdLineStart, mdNotice } from '@/mcp-server/markdown-text.js';
 import {
   DRUG_INFO_SECTIONS,
   type DrugInfoSection,
@@ -47,7 +47,7 @@ const ReferencesSchema = z
       })
       .describe('One source ChEMBL cites for the record.'),
   )
-  .describe('The sources ChEMBL cites for the record. Empty when it cites none.');
+  .describe('Sources cited for this record. Empty when none are cited or refs_omitted is true.');
 
 const MechanismSchema = z
   .object({
@@ -73,6 +73,24 @@ const MechanismSchema = z
       .describe(
         'The form of the drug the mechanism is recorded on — the parent, or one of its salts or other alternate forms. Null when ChEMBL names none.',
       ),
+    direct_interaction: z
+      .boolean()
+      .nullable()
+      .describe('Whether ChEMBL records a direct interaction with the target. Null when unknown.'),
+    mechanism_comment: z.string().nullable().describe('Mechanism details, or null when absent.'),
+    selectivity_comment: z.string().nullable().describe('Target selectivity, or null when absent.'),
+    binding_site_comment: z
+      .string()
+      .nullable()
+      .describe('Binding site details, or null when absent.'),
+    variant_mutation: z
+      .string()
+      .nullable()
+      .describe('Target mutation as recorded, e.g. T790M. Null when absent.'),
+    variant_accession: z
+      .string()
+      .nullable()
+      .describe('Accession of the variant protein, e.g. P00533. Null when absent.'),
     refs: ReferencesSchema,
   })
   .describe('One mechanism of action linked to its molecular target.');
@@ -123,7 +141,7 @@ const IndicationSchema = z
         'The forms of the drug the indication is recorded on, each with its own highest phase for it. Empty when ChEMBL names none.',
       ),
     refs: ReferencesSchema.describe(
-      'Distinct sources from the rows included in this indication. Empty when none are cited.',
+      'Distinct sources from the rows included in this indication. Empty when none are cited or refs_omitted is true.',
     ),
   })
   .describe(
@@ -295,6 +313,11 @@ function buildNotice(
   };
   const lists = [mechanisms, indications, warnings];
   const clauses: string[] = [];
+  if (info.refs_omitted) {
+    clauses.push(
+      'Source references were omitted by include_refs: false. Set include_refs to true to retrieve them.',
+    );
+  }
   const atPhaseMin =
     info.indication_phase_min === undefined
       ? ''
@@ -438,22 +461,9 @@ function renderListState(
 /** A flag on the header line, or — when unknown. */
 const renderFlag = (flag: boolean | null) => (flag === null ? '—' : String(flag));
 
-/**
- * A URL as a CommonMark link destination in pointy brackets, which holds any
- * character but a line break and an unescaped `<` or `>`. The brackets, the
- * backslash, and `&` (which would open a character reference) take a backslash
- * and a line break is percent-encoded, so a reader parses back the URL as
- * written, percent-encoding only what a URL cannot hold, as `encodeURI` does.
- */
-function linkDestination(url: string): string {
-  return url
-    .replace(/[\\<>&]/g, (char) => `\\${char}`)
-    .replace(/\r\n?|\n/g, (lineBreak) => encodeURIComponent(lineBreak));
-}
-
 /** Sources nested under a drug pharmacology record. */
-function renderReferences(refs: z.infer<typeof ReferencesSchema>): string[] {
-  if (refs.length === 0) return ['  - no source recorded'];
+function renderReferences(refs: z.infer<typeof ReferencesSchema>, omitted = false): string[] {
+  if (refs.length === 0) return omitted ? [] : ['  - no source recorded'];
   return refs.map((ref) => {
     const link = ref.ref_url === null ? '—' : `[source](<${linkDestination(ref.ref_url)}>)`;
     return `  - ${mdLineStart(ref.ref_type ?? '—')} ${mdInline(ref.ref_id ?? '—')} — ${link}`;
@@ -463,7 +473,7 @@ function renderReferences(refs: z.infer<typeof ReferencesSchema>): string[] {
 export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
   title: 'chembl-get-drug-info',
   description:
-    'Drug pharmacology from ChEMBL: mechanisms of action and their targets, indications and their phases, withdrawal and boxed-warning records, and the sources ChEMBL cites for each. The molecule_chembl_id can identify the parent, a salt, or another alternate form. Both flags and every list cover the family under parent_molecule_chembl_id, including isotope-labelled forms. max_phase and first_approval describe the queried form. Withdrawn drugs retain phase 4; read withdrawn and warnings for market status. Set indication_phase_min to filter indication rows before merging by MeSH/EFO pair. Each indication keeps the contributing forms, their own phases, and distinct references. A mechanism\'s target_chembl_id chains into chembl_get_bioactivities. Set sections to return only some of the three lists; a list left out is counted, not read. Set include_family_forms to also list the member forms of the family (the parent, salts, stereoisomers, and deuterated or radiolabelled analogs) with the own phase, approval year, and flags of each. Each list marks its retrieval state: "complete" covers the selected rows, "truncated" hit the page cap or was left out by sections, and "failed" leaves the list and its count unknown; see the matching *_failure.',
+    'Drug pharmacology from ChEMBL: mechanisms of action with target variants, direct interaction flags and comments, indications and their phases, withdrawal and boxed-warning records, and the sources ChEMBL cites for each. Set include_refs to false to omit citations. The molecule_chembl_id can identify the parent, a salt, or another alternate form. Both flags and every list cover the family under parent_molecule_chembl_id, including isotope-labelled forms. max_phase and first_approval describe the queried form. Withdrawn drugs retain phase 4; read withdrawn and warnings for market status. Set indication_phase_min to filter indication rows before merging by MeSH/EFO pair. Each indication keeps the contributing forms, their own phases, and distinct references when requested. A mechanism\'s target_chembl_id chains into chembl_get_bioactivities. Set sections to return only some of the three lists; a list left out is counted, not read. Set include_family_forms to also list the member forms of the family (the parent, salts, stereoisomers, and deuterated or radiolabelled analogs) with the own phase, approval year, and flags of each. Each list marks its retrieval state: "complete" covers the selected rows, "truncated" hit the page cap or was left out by sections, and "failed" leaves the list and its count unknown; see the matching *_failure.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     indication_phase_min: z
@@ -479,6 +489,12 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       .optional()
       .describe(
         "Set true to also list the drug's family forms (the parent, its salts, stereoisomers, and deuterated or radiolabelled analogs) in family_forms, each at its own ID, name, phase, first-approval year, and flags, with family_forms_status, family_forms_total_count, and family_forms_failure. Default false: none of those four keys appears. Costs no extra request.",
+      ),
+    include_refs: z
+      .boolean()
+      .optional()
+      .describe(
+        'Include source references on mechanisms, indications and warnings. Defaults to true. False returns empty refs arrays and marks refs_omitted.',
       ),
     molecule_chembl_id: moleculeRefInput.describe(
       'ChEMBL molecule ID (from chembl_search_molecules), e.g. "CHEMBL939" for gefitinib, or the molecule\'s standard InChIKey, e.g. "XGALLCVXEZPNRQ-UHFFFAOYSA-N". A salt or other alternate form answers with its parent\'s family, the same as the parent.',
@@ -526,6 +542,12 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       .nullable()
       .describe(
         'Whether any form of the drug\'s family carries a boxed ("black box") warning on its label — the parent and every form ChEMBL files under it, salts and isotope-labelled and deuterated analogs included; warnings names the country and the label cited, and each warning\'s molecule_chembl_id names the form it is filed on. Null when no form read carries the flag and not every form could be read, as the notice then says — unknown, never a guessed false.',
+      ),
+    refs_omitted: z
+      .literal(true)
+      .optional()
+      .describe(
+        'Present only when include_refs is false. Empty refs arrays then say nothing about source availability.',
       ),
     mechanisms: z
       .array(MechanismSchema)
@@ -581,7 +603,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       .string()
       .optional()
       .describe(
-        "Disclosure of anything the lists and the family-level fields do not say for themselves: a list whose upstream fetch timed out or failed (so its emptiness means nothing), a list the page cap bounded, a list sections left out (with the rows ChEMBL records for it), a read of the family's forms that failed or was cut short (so withdrawn and black_box_warning may not cover every form), or — only when the mechanism and indication lists both came back complete and empty — that the molecule may be a research compound rather than a drug.",
+        "Disclosure of anything the lists and the family-level fields do not say for themselves: omitted references, a list whose upstream fetch timed out or failed (so its emptiness means nothing), a list the page cap bounded, a list sections left out (with the rows ChEMBL records for it), a read of the family's forms that failed or was cut short (so withdrawn and black_box_warning may not cover every form), or — only when the mechanism and indication lists both came back complete and empty — that the molecule may be a research compound rather than a drug.",
       ),
   },
 
@@ -613,6 +635,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       ctx,
       {
         includeFamilyForms: input.include_family_forms,
+        includeRefs: input.include_refs,
         indicationPhaseMin: input.indication_phase_min,
         sections,
       },
@@ -635,6 +658,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
       `Parent: ${mdInline(result.parent_molecule_chembl_id)} — the phase and approval year are this form's own; both flags and every list below cover the parent and its alternate forms unless the notice says a read failed or was cut short`,
     );
     lines.push('');
+    if (result.refs_omitted) lines.push('refs_omitted: true', '');
     lines.push('### Mechanisms of action');
     lines.push(
       renderListState('mechanisms', {
@@ -652,7 +676,19 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
         lines.push(
           `- ${mdLineStart(m.mechanism_of_action ?? '—')} (${mdInline(m.action_type ?? '—')}) → target ${mdInline(m.target_chembl_id ?? '—')} — recorded on ${mdInline(m.molecule_chembl_id ?? '—')}`,
         );
-        lines.push(...renderReferences(m.refs));
+        if (m.direct_interaction !== null)
+          lines.push(`  - direct_interaction: ${m.direct_interaction}`);
+        for (const key of [
+          'variant_mutation',
+          'variant_accession',
+          'mechanism_comment',
+          'selectivity_comment',
+          'binding_site_comment',
+        ] as const) {
+          const value = m[key];
+          if (value !== null) lines.push(`  - ${key}: ${mdInline(value)}`);
+        }
+        lines.push(...renderReferences(m.refs, result.refs_omitted));
       }
     }
     lines.push('');
@@ -685,7 +721,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
         lines.push(
           `- ${mdLineStart(i.mesh_heading ?? '—')} [MeSH ${mdInline(i.mesh_id ?? '—')}] / EFO: ${mdInline(i.efo_term ?? '—')} [${mdInline(i.efo_id ?? '—')}] (max phase ${i.max_phase_for_ind ?? '—'}) — recorded on ${forms || '—'}`,
         );
-        lines.push(...renderReferences(i.refs));
+        lines.push(...renderReferences(i.refs, result.refs_omitted));
       }
     }
     lines.push('');
@@ -705,7 +741,7 @@ export const chemblGetDrugInfo = tool('chembl_get_drug_info', {
         lines.push(
           `- ${mdLineStart(warning.warning_type ?? '—')} — class: ${mdInline(warning.warning_class ?? '—')} | country: ${mdInline(warning.warning_country ?? '—')} | year: ${warning.warning_year ?? '—'} | description: ${mdInline(warning.warning_description ?? '—')} | EFO: ${mdInline(warning.efo_term ?? '—')} [${mdInline(warning.efo_id ?? '—')}] | recorded on ${mdInline(warning.molecule_chembl_id ?? '—')}`,
         );
-        lines.push(...renderReferences(warning.refs));
+        lines.push(...renderReferences(warning.refs, result.refs_omitted));
       }
     }
     if (result.family_forms_status !== undefined) {
